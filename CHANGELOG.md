@@ -11,9 +11,27 @@ file was introduced.
 
 ### Security
 
+- The connect handshake no longer sends the user's password. `jdev/sys/getPublicKey`
+  and `jdev/sys/getcertificate` need no credentials, yet both went out with
+  HTTP Basic Auth on every connect and reconnect. Over `http://` that exposed
+  the password to anyone on the LAN before the encrypted token login started,
+  and in `PinOnFirstUse` it reached the server before the pin was established.
+  `HttpClient::get_public_key`, `get_certificate` and `bootstrap_pin` lose
+  their `username`/`password` parameters.
 - `rsa` 0.10 replaces 0.9 and fixes RUSTSEC-2023-0071 (Marvin Attack). The
   advisory covered private-key operations, which this crate never performs, so
   it was accepted until now; the ignore in `.cargo/audit.toml` is gone.
+
+### Added
+
+- `HttpClient::get` fetches any file from the Miniserver (e.g.
+  `data/LoxAPP3.json`) over the session's TLS settings, so applications need
+  no HTTP client of their own. Bodies are capped at `max_bytes`, non-`2xx` is
+  an error, and redirects are not followed.
+- `LoxClient::http` hands out the connection's `HttpClient`, sharing its
+  `TlsContext` and certificate pin.
+- Every answer the client fetches itself is now capped at `MAX_LL_BYTES`
+  (1 MiB); before, a response was read into memory whatever its size.
 
 ### Changed
 

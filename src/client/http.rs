@@ -4,6 +4,11 @@
 //! certificate chain and the reachability probe — but they must not pull in a
 //! second HTTP client or a second rustls crypto provider, so they reuse the
 //! [`TlsContext`] that also backs the WebSocket connection.
+//!
+//! [`HttpClient::get`] opens the same path to applications that need a file
+//! from the Miniserver, such as `data/LoxAPP3.json`, so they need no HTTP
+//! client of their own either. It stays a single-request client on purpose:
+//! no redirects, no pooling, a hard size cap on every answer.
 
 use crate::auth::ll_status_code;
 use crate::client::connect::Endpoints;
@@ -12,9 +17,9 @@ use crate::crypto::normalize_public_key_pem;
 use crate::error::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, LengthLimitError, Limited};
 use hyper::Request;
-use hyper::header::{AUTHORIZATION, HOST};
+use hyper::header::{AUTHORIZATION, HOST, LOCATION};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use sonic_rs::{JsonValueTrait, Value};
@@ -30,6 +35,9 @@ pub const CMD_API: &str = "jdev/cfg/api";
 pub const TIMEOUT_SECS: u64 = 30;
 /// Reachability probes must fail fast; they gate the reconnect loop.
 pub const REACHABILITY_TIMEOUT_SECS: u64 = 3;
+/// Size cap for the JSON answers the client fetches itself (public key,
+/// certificate chain, API info). Each is a few KiB at most.
+pub const MAX_LL_BYTES: usize = 1 << 20;
 
 /// Miniserver facts from `jdev/cfg/apiKey` and `jdev/cfg/api`.
 ///
@@ -102,11 +110,13 @@ impl HttpClient {
         }
     }
 
-    /// Fetch and normalize the Miniserver RSA public key via HTTP Basic Auth.
-    pub async fn get_public_key(&self, username: &str, password: &str) -> Result<String> {
-        let body = self
-            .get_ll(CMD_GET_PUBLIC_KEY, Some((username, password)), TIMEOUT_SECS)
-            .await?;
+    /// Fetch and normalize the Miniserver RSA public key.
+    ///
+    /// Sent without credentials: the endpoint needs none, and over plain
+    /// `http` Basic Auth would hand the user's password to anyone on the LAN
+    /// before the encrypted token login even starts.
+    pub async fn get_public_key(&self) -> Result<String> {
+        let body = self.get_ll(CMD_GET_PUBLIC_KEY, None, TIMEOUT_SECS).await?;
         let root = parse_json(&body)?;
         let ll = root
             .get("LL")
@@ -122,14 +132,12 @@ impl HttpClient {
     }
 
     /// Fetch the PEM certificate chain from `jdev/sys/getcertificate`.
-    pub async fn get_certificate(&self, username: &str, password: &str) -> Result<String> {
-        let body = self
-            .get_ll(
-                CMD_GET_CERTIFICATE,
-                Some((username, password)),
-                TIMEOUT_SECS,
-            )
-            .await?;
+    ///
+    /// Sent without credentials, like [`HttpClient::get_public_key`]: in
+    /// [`crate::client::TlsMode::PinOnFirstUse`] this runs before the pin
+    /// exists, so a man in the middle would otherwise receive the password.
+    pub async fn get_certificate(&self) -> Result<String> {
+        let body = self.get_ll(CMD_GET_CERTIFICATE, None, TIMEOUT_SECS).await?;
         let root = parse_json(&body)?;
         let chain = root
             .get("LL")
@@ -149,8 +157,8 @@ impl HttpClient {
     /// this request itself may run over the very connection whose certificate
     /// is being pinned — see the [TLS module docs](crate::client::tls) for the
     /// resulting trust-on-first-use caveat.
-    pub async fn bootstrap_pin(&self, username: &str, password: &str) -> Result<[u8; 32]> {
-        let pem = self.get_certificate(username, password).await?;
+    pub async fn bootstrap_pin(&self) -> Result<[u8; 32]> {
+        let pem = self.get_certificate().await?;
         let spki = spki_sha256_from_pem_chain(&pem)?;
         self.tls.adopt_spki(spki)?;
         Ok(spki)
@@ -194,34 +202,65 @@ impl HttpClient {
         credentials: Option<(&str, &str)>,
         timeout_secs: u64,
     ) -> Result<Bytes> {
-        let (status, body) = self
-            .get(path, credentials, Duration::from_secs(timeout_secs))
-            .await?;
-        if status != 200 {
-            return Err(Error::HttpStatus {
-                status,
-                message: format!("GET /{path}"),
-            });
-        }
-        Ok(body)
+        self.get(
+            path,
+            credentials,
+            Duration::from_secs(timeout_secs),
+            MAX_LL_BYTES,
+        )
+        .await
     }
 
-    async fn get(
+    /// One `GET /{path}` against the Miniserver, returning the response body.
+    ///
+    /// For files the built-in requests do not cover, such as
+    /// `data/LoxAPP3.json`. Runs over the same [`TlsContext`] as the
+    /// WebSocket, so a pinned certificate guards this request too. A leading
+    /// `/` on `path` is optional.
+    ///
+    /// - `credentials` are sent as HTTP Basic Auth, which over plain `http` is
+    ///   readable by anyone on the network path. Prefer `https` with a pinned
+    ///   certificate whenever credentials are involved.
+    /// - `timeout` covers the whole request: connect, TLS handshake, headers
+    ///   and body.
+    /// - Reading stops with [`Error::Http`] once the body exceeds `max_bytes`.
+    /// - Any status other than `2xx` is an [`Error::HttpStatus`]. Redirects are
+    ///   **not** followed; a `3xx` error names its `Location` instead.
+    pub async fn get(
         &self,
         path: &str,
         credentials: Option<(&str, &str)>,
         timeout: Duration,
-    ) -> Result<(u16, Bytes)> {
-        tokio::time::timeout(timeout, self.get_inner(path, credentials))
+        max_bytes: usize,
+    ) -> Result<Bytes> {
+        let path = path.trim_start_matches('/');
+        let response = tokio::time::timeout(timeout, self.get_inner(path, credentials, max_bytes))
             .await
-            .map_err(|_| Error::Timeout(format!("HTTP GET /{path}")))?
+            .map_err(|_| Error::Timeout(format!("HTTP GET /{path}")))??;
+        match response.status {
+            200..=299 => Ok(response.body),
+            status @ 300..=399 => Err(Error::HttpStatus {
+                status,
+                message: match response.location {
+                    Some(to) => {
+                        format!("GET /{path} redirects to {to} (redirects are not followed)")
+                    }
+                    None => format!("GET /{path} redirects (redirects are not followed)"),
+                },
+            }),
+            status => Err(Error::HttpStatus {
+                status,
+                message: format!("GET /{path}"),
+            }),
+        }
     }
 
     async fn get_inner(
         &self,
         path: &str,
         credentials: Option<(&str, &str)>,
-    ) -> Result<(u16, Bytes)> {
+        max_bytes: usize,
+    ) -> Result<RawResponse> {
         let addr = format!("{}:{}", self.host, self.port);
         let tcp = TcpStream::connect(&addr)
             .await
@@ -265,16 +304,36 @@ impl HttpClient {
             .await
             .map_err(|e| Error::http(e.to_string()))?;
         let status = resp.status().as_u16();
-        let body = resp
-            .into_body()
+        let location = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let body = Limited::new(resp.into_body(), max_bytes)
             .collect()
             .await
-            .map_err(|e| Error::http(e.to_string()))?
+            .map_err(|e| {
+                if e.is::<LengthLimitError>() {
+                    Error::http(format!("GET /{path}: response exceeds {max_bytes} bytes"))
+                } else {
+                    Error::http(e.to_string())
+                }
+            })?
             .to_bytes();
         drop(sender);
         driver.abort();
-        Ok((status, body))
+        Ok(RawResponse {
+            status,
+            location,
+            body,
+        })
     }
+}
+
+struct RawResponse {
+    status: u16,
+    location: Option<String>,
+    body: Bytes,
 }
 
 trait Transport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}

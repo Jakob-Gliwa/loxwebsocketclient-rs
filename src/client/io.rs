@@ -101,9 +101,14 @@ struct SessionResult {
 /// Run the full connect / listen / reconnect supervisor until stop.
 ///
 /// `ready` is signaled once after the first successful auth, or with an error
-/// if the initial connect fails.
+/// if the initial connect fails. `setup` is built by the caller so that it can
+/// share the [`TlsContext`] (and with it any certificate pin) with the
+/// [`HttpClient`] it hands out; a setup error still ends here, so the handler
+/// sees `Closed` exactly as before.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_supervisor<H: LoxHandler>(
     cfg: ConnectConfig,
+    setup: Result<(Endpoints, TlsContext)>,
     handler: H,
     cmd_tx: mpsc::Sender<IoCommand>,
     cmd_rx: mpsc::Receiver<IoCommand>,
@@ -115,9 +120,7 @@ pub async fn run_supervisor<H: LoxHandler>(
     // the supervisor with it and leave the client wedged in `Connected`.
     let mut handler = HandlerGuard::new(handler);
 
-    let setup = Endpoints::from_loxone_url(&cfg.loxone_url)
-        .and_then(|endpoints| TlsContext::new(cfg.tls.clone()).map(|tls| (tls, endpoints)));
-    let (tls, endpoints) = match setup {
+    let (endpoints, tls) = match setup {
         Ok(v) => v,
         Err(e) => {
             error!("connection setup failed: {e}");
@@ -356,7 +359,7 @@ async fn session_once<H: LoxHandler>(
     }
 
     if ctx.tls.needs_pin_bootstrap()
-        && let Err(e) = ctx.http.bootstrap_pin(&cfg.username, &cfg.password).await
+        && let Err(e) = ctx.http.bootstrap_pin().await
     {
         if matches!(e, Error::TlsPinMismatch { .. }) {
             bail!(e);
@@ -369,7 +372,7 @@ async fn session_once<H: LoxHandler>(
     // `nextSalt/{stale}/…` and earn a spurious 401.
     let mut salt = SaltState::new();
 
-    let public_key = match ctx.http.get_public_key(&cfg.username, &cfg.password).await {
+    let public_key = match ctx.http.get_public_key().await {
         Ok(k) => k,
         Err(e) => bail!(e),
     };
