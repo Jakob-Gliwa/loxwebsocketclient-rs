@@ -214,6 +214,13 @@ pub fn spki_sha256_from_pem_chain(pem: &str) -> Result<[u8; 32]> {
     spki_sha256_of(leaf)
 }
 
+// rustls 0.23.48 deprecated the ring provider for lacking post-quantum key
+// exchange (X25519MLKEM768 exists only in the aws-lc-rs provider). Checked
+// against a Gen2 Miniserver in 2026-12 with OpenSSL 3.5: TLS 1.3 with X25519
+// succeeds, X25519MLKEM768 alone ends in a handshake_failure alert. Switching to
+// aws-lc-rs would buy nothing but a C/cmake build dependency. Revisit if Loxone
+// firmware starts offering hybrid PQ groups.
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
