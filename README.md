@@ -76,6 +76,25 @@ Caveats worth knowing before choosing a pin mode:
 - Chain validation against the *Loxone Root Certificate* is deliberately **not** implemented. The pin modes check the leaf public key; the chain is parsed and logged, never trusted.
 - The pin modes also skip hostname verification, because the certificate name (`{ip}.{snr}.dyndns.loxonecloud.com`) practically never matches the address dialled.
 
+### Credentials on the wire
+
+The connect handshake never sends the password in the clear: `jdev/sys/getPublicKey` and `jdev/sys/getcertificate` go out without credentials, and the login itself runs as an RSA/AES-encrypted token exchange over the WebSocket, even on plain `ws://`.
+
+`HttpClient::get` is the exception you opt into. Its `credentials` travel as HTTP Basic Auth, which over `http://` anyone on the network path can read. On a Gen2 Miniserver use `https://` with `PinOnFirstUse` or `Pinned` whenever credentials are involved; Gen1 Miniservers have no TLS, so there Basic Auth is always readable on the LAN.
+
+## HTTP requests
+
+`LoxClient::http()` returns an `HttpClient` that shares the session's `TlsContext`, pin included, so an application can fetch files such as `data/LoxAPP3.json` without an HTTP client of its own:
+
+```rust,ignore
+let body = client
+    .http()
+    .get("data/LoxAPP3.json", Some((user, pass)), Duration::from_secs(30), 32 << 20)
+    .await?;
+```
+
+It is a single-request client by design: every response is capped at `max_bytes`, any status other than `2xx` is an `Error::HttpStatus`, and redirects are not followed (a `3xx` error names its `Location`).
+
 ## Tokens
 
 Tokens are held in memory and never exposed through a getter. By default they are also **transient** — each process start acquires a new one; see [Persisting the token](#persisting-the-token) to change that.

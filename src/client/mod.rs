@@ -192,6 +192,7 @@ pub struct LoxClient<H: LoxHandler> {
     shared: Arc<SharedState>,
     stopped: Arc<AtomicBool>,
     username: String,
+    http: HttpClient,
     /// `None` once [`LoxClient::stop`] has taken it, which is how [`Drop`]
     /// tells an already-stopped client from a dropped one.
     join: Option<JoinHandle<()>>,
@@ -230,6 +231,14 @@ impl<H: LoxHandler> LoxClient<H> {
         let (cmd_tx, cmd_rx) = mpsc::channel(cfg.command_channel_depth.max(1));
         let (ready_tx, ready_rx) = oneshot::channel();
         let username = cfg.username.clone();
+        // Built here rather than in the supervisor so the HttpClient handed
+        // out by `http()` shares the session's TlsContext and certificate pin.
+        let setup = Endpoints::from_loxone_url(&cfg.loxone_url)
+            .and_then(|endpoints| TlsContext::new(cfg.tls.clone()).map(|tls| (endpoints, tls)));
+        let http = setup
+            .as_ref()
+            .ok()
+            .map(|(endpoints, tls)| HttpClient::new(endpoints, tls.clone()));
 
         let shared_task = Arc::clone(&shared);
         let stopped_task = Arc::clone(&stopped);
@@ -237,6 +246,7 @@ impl<H: LoxHandler> LoxClient<H> {
         let join = tokio::spawn(async move {
             run_supervisor(
                 cfg,
+                setup,
                 handler,
                 supervisor_tx,
                 cmd_rx,
@@ -247,26 +257,44 @@ impl<H: LoxHandler> LoxClient<H> {
             .await;
         });
 
-        match ready_rx.await {
-            Ok(Ok(())) => Ok(Self {
+        match (ready_rx.await, http) {
+            (Ok(Ok(())), Some(http)) => Ok(Self {
                 cmd_tx,
                 shared,
                 stopped,
                 username,
+                http,
                 join: Some(join),
                 _handler: PhantomData,
             }),
-            Ok(Err(e)) => {
+            // The supervisor reports ready only after a successful setup, so
+            // `http` is always `Some` here; treat the impossible case as a
+            // failed start rather than panicking.
+            (Ok(Ok(())), None) => {
+                stopped.store(true, Ordering::Relaxed);
+                let _ = join.await;
+                Err(Error::protocol("connection setup failed"))
+            }
+            (Ok(Err(e)), _) => {
                 stopped.store(true, Ordering::Relaxed);
                 let _ = join.await;
                 Err(e)
             }
-            Err(_) => {
+            (Err(_), _) => {
                 stopped.store(true, Ordering::Relaxed);
                 let _ = join.await;
                 Err(Error::ws("IO task exited before ready"))
             }
         }
+    }
+
+    /// HTTP client bound to this connection's Miniserver and TLS settings.
+    ///
+    /// It shares the session's [`TlsContext`], so a certificate pinned for the
+    /// WebSocket (or learned on first use) also guards these requests. Use
+    /// [`HttpClient::get`] for files such as `data/LoxAPP3.json`.
+    pub fn http(&self) -> &HttpClient {
+        &self.http
     }
 
     /// Send an encrypted request/response command; returns the type-0 payload.
