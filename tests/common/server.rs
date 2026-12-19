@@ -79,8 +79,16 @@ pub(crate) async fn handle_connection(mut stream: TcpStream, state: Arc<FakeStat
 
     let path = target.trim_start_matches('/').to_string();
     state.push(Entry::HttpGet { path: path.clone() });
-    let (status, body) = http_response(&state.cfg, &path);
-    let _ = write_http(&mut stream, status, &body).await;
+    let authorized = header_value(&head, "authorization")
+        == Some(super::basic_auth_header(super::TEST_USER, super::TEST_PASSWORD).as_str());
+    let has_auth = header_value(&head, "authorization").is_some();
+    let (status, body) = http_response(&state.cfg, &path, authorized, has_auth);
+    let extra = if status == 302 {
+        "Location: http://elsewhere.example/target\r\n"
+    } else {
+        ""
+    };
+    let _ = write_http_with(&mut stream, status, extra, &body).await;
     let _ = stream.shutdown().await;
 }
 
@@ -124,15 +132,28 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 }
 
 async fn write_http(stream: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
+    write_http_with(stream, status, "", body).await
+}
+
+/// `extra` is zero or more complete header lines, each ending in `\r\n`.
+async fn write_http_with(
+    stream: &mut TcpStream,
+    status: u16,
+    extra: &str,
+    body: &str,
+) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
+        302 => "Found",
         400 => "Bad Request",
+        401 => "Unauthorized",
         _ => "Not Found",
     };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
+         {extra}\
          Connection: close\r\n\
          \r\n",
         body.len()
@@ -142,9 +163,22 @@ async fn write_http(stream: &mut TcpStream, status: u16, body: &str) -> io::Resu
     stream.flush().await
 }
 
-fn http_response(cfg: &FakeConfig, path: &str) -> (u16, String) {
+/// Body of the fake `data/LoxAPP3.json`, served only with valid Basic Auth.
+pub const STRUCTURE_FILE_BODY: &str = r#"{"msInfo":{"serialNr":"504F94A0B1C2"},"controls":{}}"#;
+
+/// Size of `test/big`, the oversized answer for size-cap tests.
+pub const BIG_BODY_BYTES: usize = 64 * 1024;
+
+fn http_response(cfg: &FakeConfig, path: &str, authorized: bool, has_auth: bool) -> (u16, String) {
     match path {
-        "jdev/sys/getPublicKey" => (200, public_key_body(cfg)),
+        "data/LoxAPP3.json" if authorized => (200, STRUCTURE_FILE_BODY.to_string()),
+        "data/LoxAPP3.json" => (401, String::new()),
+        "test/redirect" => (302, String::new()),
+        "test/big" => (200, "x".repeat(BIG_BODY_BYTES)),
+        // Real Miniservers accept credentials here too; the fake refuses them
+        // so that sending the password before the token login fails loudly.
+        "jdev/sys/getPublicKey" if !has_auth => (200, public_key_body(cfg)),
+        "jdev/sys/getPublicKey" => (400, "credentials must not be sent".to_string()),
         "jdev/cfg/apiKey" if cfg.serve_api_key => (200, api_body(cfg, "dev/cfg/apiKey")),
         "jdev/cfg/api" if cfg.serve_api => (200, api_body(cfg, "dev/cfg/api")),
         _ => (404, r#"{"LL":{"Code":"404"}}"#.to_string()),

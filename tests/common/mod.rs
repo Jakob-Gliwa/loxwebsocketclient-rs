@@ -55,6 +55,16 @@ pub const TEST_USER: &str = "admin";
 pub const TEST_PASSWORD: &str = "hunter2";
 pub const TEST_VISU_PASSWORD: &str = "1234";
 
+/// `Authorization` header value for HTTP Basic Auth, as the client sends it.
+pub fn basic_auth_header(user: &str, password: &str) -> String {
+    use base64::Engine as _;
+    let raw = format!("{user}:{password}");
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(raw)
+    )
+}
+
 /// `validUntil` far enough out that the client always considers the token
 /// reusable (seconds since 2009-01-01, i.e. some time in 2049).
 pub const FAR_FUTURE_VALID_UNTIL: i64 = 40 * 365 * 24 * 3600;
