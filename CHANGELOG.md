@@ -17,6 +17,7 @@ file was introduced.
 
 ### Changed
 
+- MSRV raised from 1.99 to 1.100, the current stable release.
 - The `tokio` dependency no longer enables `rt-multi-thread` and `signal`; the
   library only needs `rt`. Applications that used `#[tokio::main]` or
   `tokio::signal` through this crate's features must enable them on their own
