@@ -1,5 +1,5 @@
 # Weekly dependency PRs. Semver-major bumps stay separate because they usually
-# need code changes. CI's MSRV job (`cargo +1.99 check --locked`) rejects lockfile bumps
+# need code changes. CI's MSRV job (`cargo +1.100 check --locked`) rejects lockfile bumps
 # that would raise the effective minimum Rust version.
 version: 2
 updates:
