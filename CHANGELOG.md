@@ -22,6 +22,13 @@ file was introduced.
   advisory covered private-key operations, which this crate never performs, so
   it was accepted until now; the ignore in `.cargo/audit.toml` is gone.
 
+### Fixed
+
+- Estimated message headers were not recognised. The Miniserver flags them
+  with info byte `0x80`, the client checked `0x01`, so it took the exact
+  header that follows for the payload and lost the message; seen with
+  `data/LoxAPP3.json` over the WebSocket.
+
 ### Added
 
 - `HttpClient::get` fetches any file from the Miniserver (e.g.
