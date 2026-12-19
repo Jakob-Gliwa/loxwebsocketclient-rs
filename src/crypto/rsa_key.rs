@@ -2,9 +2,9 @@
 
 use crate::error::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use getrandom::SysRng;
 use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::pkcs8::DecodePublicKey;
-use getrandom::SysRng;
 use rsa::{Pkcs1v15Encrypt, PublicKey};
 
 /// Normalize a Miniserver public key into a strict SPKI PEM.
@@ -71,8 +71,8 @@ pub fn wrap_session_key(public_key_pem: &str, session_payload: &str) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsa::traits::PublicKeyParts;
     use rsa::PrivateKey;
+    use rsa::traits::PublicKeyParts;
 
     fn test_keypair() -> (PrivateKey, String) {
         let priv_key = PrivateKey::new(&mut SysRng, 2048).unwrap();
