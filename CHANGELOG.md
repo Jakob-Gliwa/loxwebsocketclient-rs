@@ -17,6 +17,10 @@ file was introduced.
 
 ### Changed
 
+- The `tokio` dependency no longer enables `rt-multi-thread` and `signal`; the
+  library only needs `rt`. Applications that used `#[tokio::main]` or
+  `tokio::signal` through this crate's features must enable them on their own
+  `tokio` dependency.
 - Randomness for the AES session key, IV and salt and for the RSA padding now
   comes straight from the operating system via `getrandom` 0.4. The direct
   `rand` dependency is gone (it stays in the tree only through
