@@ -47,8 +47,13 @@ pub struct WsBinHdr {
 impl WsBinHdr {
     pub const SIZE: usize = 8;
     pub const MAGIC: u8 = 0x03;
-    /// Info bit 0: payload length is estimated; an exact header follows.
-    pub const INFO_ESTIMATED: u8 = 0x01;
+    /// Info flag: payload length is estimated; an exact header follows.
+    ///
+    /// The spec calls it the "1st bit" of the info byte, which reads like bit 0
+    /// but is the most significant one: a Gen2 Miniserver (firmware 17)
+    /// announces `data/LoxAPP3.json` with info `0x80`. Checking `0x01` instead
+    /// took the exact header for the payload and lost the message.
+    pub const INFO_ESTIMATED: u8 = 0x80;
 
     #[inline]
     pub fn payload_len(&self) -> u32 {
@@ -106,6 +111,20 @@ mod tests {
         buf[2] = WsBinHdr::INFO_ESTIMATED;
         let hdr = parse_header(&buf).unwrap().unwrap();
         assert!(hdr.is_estimated());
+    }
+
+    /// The two headers a Gen2 Miniserver sent ahead of `data/LoxAPP3.json`,
+    /// byte for byte: an estimate, then the exact length.
+    #[test]
+    fn real_estimated_header_pair() {
+        let estimated = [0x03, 0x01, 0x80, 0x00, 0xd1, 0xdd, 0x05, 0x00];
+        let exact = [0x03, 0x01, 0x00, 0x00, 0xbf, 0xd9, 0x05, 0x00];
+        let first = parse_header(&estimated).unwrap().unwrap();
+        assert!(first.is_estimated());
+        assert_eq!(first.payload_len(), 384_465);
+        let second = parse_header(&exact).unwrap().unwrap();
+        assert!(!second.is_estimated());
+        assert_eq!(second.payload_len(), 383_423);
     }
 
     #[test]

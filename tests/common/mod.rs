@@ -333,7 +333,7 @@ impl SessionHandle {
     pub fn send_estimated_then_message(&self, msg_type: u8, announced: u32, payload: &[u8]) {
         self.send(Ctrl::Write {
             blobs: vec![
-                ws::frame(ws::OP_BINARY, &lox_header(msg_type, 0x01, announced)),
+                ws::frame(ws::OP_BINARY, &lox_header(msg_type, 0x80, announced)),
                 ws::frame(
                     ws::OP_BINARY,
                     &lox_header(msg_type, 0, payload.len() as u32),
