@@ -9,6 +9,23 @@ file was introduced.
 
 ## [Unreleased]
 
+### Security
+
+- `rsa` 0.10 replaces 0.9 and fixes RUSTSEC-2023-0071 (Marvin Attack). The
+  advisory covered private-key operations, which this crate never performs, so
+  it was accepted until now; the ignore in `.cargo/audit.toml` is gone.
+
+### Changed
+
+- Randomness for the AES session key, IV and salt and for the RSA padding now
+  comes straight from the operating system via `getrandom` 0.4. The direct
+  `rand` dependency is gone (it stays in the tree only through
+  `fastwebsockets`).
+- Semver-compatible dependency updates, among them `hyper` 1.13, `rustls`
+  0.23.49 and `tokio` 1.54.2. `rustls` 0.23.48 deprecated its *ring* provider
+  for lacking post-quantum key exchange; the Miniserver does not offer
+  X25519MLKEM768, so *ring* stays.
+
 ## [0.3.2] - 2026-10-30
 
 ### Security

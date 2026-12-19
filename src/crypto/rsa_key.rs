@@ -4,7 +4,8 @@ use crate::error::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::pkcs8::DecodePublicKey;
-use rsa::{Pkcs1v15Encrypt, RsaPublicKey};
+use getrandom::SysRng;
+use rsa::{Pkcs1v15Encrypt, PublicKey};
 
 /// Normalize a Miniserver public key into a strict SPKI PEM.
 ///
@@ -46,11 +47,11 @@ pub fn normalize_public_key_pem(pem: &str) -> String {
 }
 
 /// Import an RSA public key from PEM (SPKI or PKCS#1).
-pub fn import_public_key(pem: &str) -> Result<RsaPublicKey> {
+pub fn import_public_key(pem: &str) -> Result<PublicKey> {
     let normalized = normalize_public_key_pem(pem);
-    match RsaPublicKey::from_public_key_pem(&normalized) {
+    match PublicKey::from_public_key_pem(&normalized) {
         Ok(key) => Ok(key),
-        Err(spki_err) => RsaPublicKey::from_pkcs1_pem(&normalized)
+        Err(spki_err) => PublicKey::from_pkcs1_pem(&normalized)
             .map_err(|pkcs1_err| Error::crypto(format!("SPKI: {spki_err}; PKCS1: {pkcs1_err}"))),
     }
 }
@@ -61,9 +62,8 @@ pub fn import_public_key(pem: &str) -> Result<RsaPublicKey> {
 /// the Miniserver does not URL-decode it there (verified empirically in Python).
 pub fn wrap_session_key(public_key_pem: &str, session_payload: &str) -> Result<String> {
     let key = import_public_key(public_key_pem)?;
-    let mut rng = rand::thread_rng();
     let encrypted = key
-        .encrypt(&mut rng, Pkcs1v15Encrypt, session_payload.as_bytes())
+        .encrypt(&mut SysRng, Pkcs1v15Encrypt, session_payload.as_bytes())
         .map_err(|e| Error::crypto(format!("RSA encrypt failed: {e}")))?;
     Ok(B64.encode(encrypted))
 }
@@ -72,12 +72,11 @@ pub fn wrap_session_key(public_key_pem: &str, session_payload: &str) -> Result<S
 mod tests {
     use super::*;
     use rsa::traits::PublicKeyParts;
-    use rsa::{RsaPrivateKey, RsaPublicKey};
+    use rsa::PrivateKey;
 
-    fn test_keypair() -> (RsaPrivateKey, String) {
-        let mut rng = rand::thread_rng();
-        let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
-        let pub_key = RsaPublicKey::from(&priv_key);
+    fn test_keypair() -> (PrivateKey, String) {
+        let priv_key = PrivateKey::new(&mut SysRng, 2048).unwrap();
+        let pub_key = PublicKey::from(&priv_key);
         use rsa::pkcs8::EncodePublicKey;
         let pem = pub_key
             .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
@@ -115,6 +114,6 @@ mod tests {
         let pt = priv_key.decrypt(Pkcs1v15Encrypt, &ct).unwrap();
         assert_eq!(String::from_utf8(pt).unwrap(), payload);
         // Ensure public key has expected size
-        assert!(priv_key.n().bits() >= 2048);
+        assert!(priv_key.n().bit_width() >= 2048);
     }
 }
