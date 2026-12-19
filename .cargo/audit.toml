@@ -1,13 +1,7 @@
-# RUSTSEC-2023-0071 — "Marvin Attack" timing sidechannel in the `rsa` crate.
+# Accepted RustSec advisories, each with the reasoning for accepting it.
 #
-# The advisory covers RSA *private key* operations: an attacker able to submit
-# ciphertexts and measure decryption timing can recover the key. This crate
-# never performs one. `wrap_session_key` (src/crypto/rsa_key.rs) encrypts the
-# AES session key with the Miniserver's *public* key, and `RsaPrivateKey` does
-# not appear outside the unit tests.
-#
-# There is no fixed release on the 0.9 line; drop this entry once `rsa` 0.10
-# is out and the crate has moved to it, together with the `rand` major-version
-# ignore in .github/dependabot.yml.
+# Empty since the move to `rsa` 0.10, which fixed RUSTSEC-2023-0071 (Marvin
+# Attack). Add an entry here only together with a comment explaining why the
+# advisory does not apply to this crate.
 [advisories]
-ignore = ["RUSTSEC-2023-0071"]
+ignore = []

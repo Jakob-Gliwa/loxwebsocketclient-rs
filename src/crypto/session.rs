@@ -12,8 +12,15 @@ use aes::cipher::{InnerIvInit, KeyInit, KeyIvInit, block_padding::NoPadding};
 use aes::{Aes256, Aes256Enc};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use cbc::{Decryptor, Encryptor};
-use rand::RngCore;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Fill `buf` from the operating system's CSPRNG.
+///
+/// Panics if the OS cannot deliver randomness, as `rand::thread_rng` did before:
+/// a key or salt must never fall back to anything weaker.
+fn os_random(buf: &mut [u8]) {
+    getrandom::fill(buf).expect("OS random source unavailable");
+}
 
 type Aes256CbcEnc = Encryptor<Aes256Enc>;
 type Aes256CbcDec = Decryptor<Aes256>;
@@ -62,9 +69,8 @@ impl SessionKeys {
     pub fn generate() -> Self {
         let mut key = [0u8; AES_KEY_SIZE];
         let mut iv = [0u8; IV_BYTES];
-        let mut rng = rand::thread_rng();
-        rng.fill_bytes(&mut key);
-        rng.fill_bytes(&mut iv);
+        os_random(&mut key);
+        os_random(&mut iv);
         Self::from_key_iv(key, iv)
     }
 
@@ -172,7 +178,7 @@ impl SaltState {
 
     fn generate_salt(&mut self) {
         let mut raw = [0u8; SALT_BYTES];
-        rand::thread_rng().fill_bytes(&mut raw);
+        os_random(&mut raw);
         // Python uses pathname2url(hex) — hex is already URL-safe.
         self.salt = hex::encode(raw);
         self.salt_time_stamp = Self::now_secs();
@@ -363,11 +369,10 @@ mod tests {
     /// which this pins against the general encoder over random input.
     #[test]
     fn percent_encoding_matches_the_general_encoder() {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
         for len in 0..96 {
             // Every remainder mod 3, so all three `=` padding cases appear.
-            let raw: Vec<u8> = (0..len).map(|_| rng.r#gen()).collect();
+            let mut raw = vec![0u8; len];
+            os_random(&mut raw);
             let encoded = B64.encode(&raw);
             let mut ours = String::new();
             percent_encode_base64(&encoded, &mut ours);

@@ -10,9 +10,8 @@ use super::{
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use hmac::{Hmac, KeyInit, Mac};
-use rand::RngCore;
 use rsa::pkcs8::DecodePrivateKey;
-use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+use rsa::{Pkcs1v15Encrypt, PrivateKey, PublicKey};
 use sha1::Sha1;
 use sha2::Sha256;
 use std::io;
@@ -25,14 +24,14 @@ use tokio::sync::mpsc;
 const WS_PATH: &str = "/ws/rfc6455";
 
 /// Parsed once per test binary; PKCS#8 parsing is cheap, key generation is not.
-static PRIVATE_KEY: LazyLock<RsaPrivateKey> = LazyLock::new(|| {
-    RsaPrivateKey::from_pkcs8_pem(super::TEST_RSA_PRIVATE_KEY_PEM).expect("parse test RSA key")
+static PRIVATE_KEY: LazyLock<PrivateKey> = LazyLock::new(|| {
+    PrivateKey::from_pkcs8_pem(super::TEST_RSA_PRIVATE_KEY_PEM).expect("parse test RSA key")
 });
 
 /// Correct multi-line SPKI PEM of [`PRIVATE_KEY`].
 static PUBLIC_KEY_PEM: LazyLock<String> = LazyLock::new(|| {
     use rsa::pkcs8::EncodePublicKey;
-    RsaPublicKey::from(&*PRIVATE_KEY)
+    PublicKey::from(&*PRIVATE_KEY)
         .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
         .expect("encode test SPKI")
 });
@@ -671,7 +670,7 @@ fn cmd_label(cmd: &str) -> String {
 
 fn random_hex(bytes: usize) -> String {
     let mut raw = vec![0u8; bytes];
-    rand::thread_rng().fill_bytes(&mut raw);
+    getrandom::fill(&mut raw).expect("OS random source");
     hex::encode(raw)
 }
 
