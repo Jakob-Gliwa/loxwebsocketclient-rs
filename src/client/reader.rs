@@ -6,7 +6,7 @@
 //! appears in a `select!`. Its only cancellation is the idle timeout, and that
 //! one is terminal.
 
-use crate::auth::{CMD_GET_VISUAL_PASSWD, parse_key_salt};
+use crate::auth::{CMD_GET_VISUAL_PASSWD, ll_status_code, parse_json, parse_key_salt};
 use crate::client::connect::AbortableRead;
 use crate::client::handler::{HandlerGuard, LoxHandler};
 use crate::client::keepalive::read_timeout;
@@ -22,6 +22,7 @@ use crate::proto::{
 use crate::sync::lock;
 use bytes::Bytes;
 use fastwebsockets::{FragmentCollectorRead, Frame, OpCode};
+use sonic_rs::JsonValueTrait;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -202,6 +203,16 @@ impl Reader {
     ) -> Result<()> {
         self.shared.metrics.record_message(msg_type);
 
+        // A file in flight claims the next binary-file message; the handler
+        // never sees a file it did not ask for itself.
+        if MessageType::from_u8(msg_type) == Some(MessageType::BinaryFile) {
+            let waiter = lock(&self.pending).take_file();
+            if let Some(waiter) = waiter {
+                let _ = waiter.resp.send(file_result(&waiter.path, payload));
+                return Ok(());
+            }
+        }
+
         // One guard for the whole message: `dispatch_event` turns a single
         // frame into thousands of per-record callbacks, so the unwind edge
         // belongs out here rather than around each one.
@@ -229,6 +240,46 @@ impl Reader {
     }
 
     /// Correlate a type-0 answer with the command that asked for it.
+    /// Hand a type-0 answer to the file in flight, if it is one; `true` when
+    /// consumed.
+    ///
+    /// Two shapes belong to the file: a raw text body with no `LL.control`
+    /// (how the spec delivers JSON/XML files), and an LL envelope refusing it,
+    /// which echoes the path or an empty control. Anything else is an answer
+    /// to an encrypted command and stays with the FIFO.
+    fn settle_file(&self, control: Option<&str>, payload: &[u8]) -> bool {
+        let mut queue = lock(&self.pending);
+        let Some(path) = queue.file_path() else {
+            return false;
+        };
+        let refusal = match control {
+            None => false,
+            Some(ctrl) if ctrl.is_empty() || same_path(ctrl, path) => true,
+            Some(_) => return false,
+        };
+        let waiter = queue.take_file().expect("file_path was Some");
+        drop(queue);
+
+        let result = if refusal {
+            let code = parse_json(payload).ok().and_then(|v| {
+                v.get("LL")
+                    .and_then(|ll| ll_status_code(ll).map(str::to_owned))
+            });
+            match code.as_deref() {
+                Some("200") => Ok(Bytes::copy_from_slice(payload)),
+                code => Err(Error::protocol(format!(
+                    "{}: Miniserver answered {}",
+                    waiter.path,
+                    code.unwrap_or("without a status code")
+                ))),
+            }
+        } else {
+            file_result(&waiter.path, payload)
+        };
+        let _ = waiter.resp.send(result);
+        true
+    }
+
     async fn on_text_message<H: LoxHandler>(
         &mut self,
         payload: &[u8],
@@ -239,6 +290,10 @@ impl Reader {
         // The value stays borrowed and encrypted here — the queue knows what it
         // sent and can usually settle the correlation by comparison alone.
         let control = extract_ll_control(payload);
+
+        if self.settle_file(control, payload) {
+            return Ok(());
+        }
 
         let resolved = {
             let mut queue = lock(&self.pending);
@@ -351,6 +406,22 @@ fn parse_close_code(payload: &[u8]) -> Option<u16> {
     } else {
         None
     }
+}
+
+/// The file, unless it is an LL refusal in disguise (e.g. `<LL Code="403"/>`,
+/// which carries no JSON `control` for [`extract_ll_control`] to find).
+fn file_result(path: &str, payload: &[u8]) -> Result<Bytes> {
+    match crate::client::http::ll_error_code(payload) {
+        Some(code) => Err(Error::protocol(format!(
+            "{path}: Miniserver answered {code}"
+        ))),
+        None => Ok(Bytes::copy_from_slice(payload)),
+    }
+}
+
+/// `LL.control` echoes a path with or without its leading slash.
+fn same_path(control: &str, path: &str) -> bool {
+    control.trim_start_matches('/') == path.trim_start_matches('/')
 }
 
 #[cfg(test)]

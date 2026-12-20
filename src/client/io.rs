@@ -59,6 +59,12 @@ pub enum IoCommand {
     /// credential on it is not, and only a fresh handshake can fix that.
     DropSession,
     Stop,
+    /// Plaintext file request (`data/LoxAPP3.json`, …) over the authenticated
+    /// session; answered with the raw file rather than an LL envelope.
+    File {
+        path: String,
+        resp: oneshot::Sender<Result<Bytes>>,
+    },
 }
 
 /// Everything that outlives a single session.

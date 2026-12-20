@@ -80,20 +80,30 @@ Caveats worth knowing before choosing a pin mode:
 
 The connect handshake never sends the password in the clear: `jdev/sys/getPublicKey` and `jdev/sys/getcertificate` go out without credentials, and the login itself runs as an RSA/AES-encrypted token exchange over the WebSocket, even on plain `ws://`.
 
-`HttpClient::get` is the exception you opt into. Its `credentials` travel as HTTP Basic Auth, which over `http://` anyone on the network path can read. On a Gen2 Miniserver use `https://` with `PinOnFirstUse` or `Pinned` whenever credentials are involved; Gen1 Miniservers have no TLS, so there Basic Auth is always readable on the LAN.
+`HttpClient::get` with `credentials` is the exception you opt into; `LoxClient::get_with_token` and `config_xml` need no password at all. Its `credentials` travel as HTTP Basic Auth, which over `http://` anyone on the network path can read. On a Gen2 Miniserver use `https://` with `PinOnFirstUse` or `Pinned` whenever credentials are involved; Gen1 Miniservers have no TLS, so there Basic Auth is always readable on the LAN.
 
-## HTTP requests
+## Files from the Miniserver
 
-`LoxClient::http()` returns an `HttpClient` that shares the session's `TlsContext`, pin included, so an application can fetch files such as `data/LoxAPP3.json` without an HTTP client of its own:
+`LoxClient` fetches what applications usually need without them knowing the Loxone paths, and without the password ever going over the network:
+
+| Method | Returns | Transport |
+|---|---|---|
+| `structure_version()` | `lastModified` stamp of the structure file | encrypted command on the WebSocket |
+| `structure_file()` | `data/LoxAPP3.json` | plaintext file request on the authenticated WebSocket |
+| `config_xml()` *(feature `config`)* | the deployed project as XML, unpacked from its LoxCC container | HTTP `dev/fslist` + `dev/fsget` with a one-time token hash |
+| `fetch_file(path)` | any other file, raw | as `structure_file()` |
+| `get_with_token(path, …)` | any HTTP endpoint the WebSocket does not serve | HTTP with a one-time token hash |
 
 ```rust,ignore
-let body = client
-    .http()
-    .get("data/LoxAPP3.json", Some((user, pass)), Duration::from_secs(30), 32 << 20)
-    .await?;
+if client.structure_version().await? != cached_version {
+    let structure = client.structure_file().await?;
+    let config = client.config_xml().await?; // features = ["config"]
+}
 ```
 
-It is a single-request client by design: every response is capped at `max_bytes`, any status other than `2xx` is an `Error::HttpStatus`, and redirects are not followed (a `3xx` error names its `Location`).
+Why the transports differ: the Miniserver serves files on the WebSocket only for a plaintext request (an encrypted one gets 404), and the filesystem API not at all there. Over HTTP the session's token stands in for the password: each request fetches a fresh key from `jdev/sys/getkey` and sends `?autht={hash}&user={user}`, which the Miniserver accepts exactly once. A hash read off the wire is worthless, so this holds on plain `http://` and on Gen1 Miniservers without TLS. An LL refusal the Miniserver serves with HTTP 200 (`{"LL":{"Code":"403"}}`, `<LL Code="403"/>`) is reported as `Error::HttpStatus` with that code.
+
+`LoxClient::http()` returns the underlying `HttpClient`, which shares the session's `TlsContext` and pin. Its `get` is a single-request client by design: every response is capped at `max_bytes`, any status other than `2xx` is an `Error::HttpStatus`, and redirects are not followed (a `3xx` error names its `Location`).
 
 ## Tokens
 
