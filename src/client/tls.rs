@@ -556,7 +556,7 @@ impl LoxoneCloudVerifier {
         name: &ServerName<'_>,
         ocsp_response: &[u8],
         refusal: rustls::Error,
-    ) -> std::result::Result<(ServerCertVerified, [u8; 32]), rustls::Error> {
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         if self.expired == ExpiredCertificates::Reject {
             return Err(refusal);
         }
@@ -601,7 +601,7 @@ impl LoxoneCloudVerifier {
                 return Err(refusal);
             }
         }
-        Ok((verified, presented))
+        Ok(verified)
     }
 }
 
@@ -672,7 +672,7 @@ impl ServerCertVerifier for LoxoneCloudVerifier {
                 Ok(verified)
             }
             Err(refusal) if is_expiry(&refusal) => {
-                let (verified, _) =
+                let verified =
                     self.verify_expired(end_entity, intermediates, &name, ocsp_response, refusal)?;
                 self.settle_serial(serial)?;
                 Ok(verified)

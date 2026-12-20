@@ -1,5 +1,8 @@
 //! Regression tests for the defect the reader was restructured around:
 //! [`fastwebsockets::FragmentCollectorRead::read_frame`] is **not cancel-safe**.
+//! The defect sits in `WebSocketRead::read_frame` beneath it, which the
+//! client's own `MessageReader` reads through as well; the collector is used
+//! here because it hands out owned frames.
 //!
 //! `parse_frame_header` consumes the two header bytes and the extended length
 //! destructively from the persistent read buffer (`buffer.advance(2)`,
