@@ -561,6 +561,9 @@ impl Session {
             return frames;
         }
         let frames = self.reply(full, ll_body(&control, &value, &code));
+        if self.state.take_drop(&cmd) {
+            return Vec::new();
+        }
         if self.state.take_hold(&cmd) {
             self.held = Some(frames);
             return Vec::new();

@@ -456,6 +456,20 @@ pub struct FakeState {
     /// Prefix of the next command whose answer is held back and sent just
     /// before the answer to the command after it: a late answer.
     hold_answer: Mutex<Option<String>>,
+    /// Prefix of the next command that gets no answer at all.
+    drop_answer: Mutex<Option<String>>,
+}
+
+fn take_matching(slot: &Mutex<Option<String>>, cmd: &str) -> bool {
+    let mut slot = slot.lock().unwrap();
+    if slot
+        .as_deref()
+        .is_some_and(|prefix| cmd.starts_with(prefix))
+    {
+        *slot = None;
+        return true;
+    }
+    false
 }
 
 impl FakeState {
@@ -481,6 +495,7 @@ impl FakeState {
             prog_file: Mutex::new(None),
             listing_override: Mutex::new(None),
             hold_answer: Mutex::new(None),
+            drop_answer: Mutex::new(None),
         })
     }
 
@@ -614,17 +629,19 @@ impl FakeState {
         *self.hold_answer.lock().unwrap() = Some(prefix.to_string());
     }
 
+    /// Never answer the next command starting with `prefix`.
+    pub fn drop_answer_to(&self, prefix: &str) {
+        *self.drop_answer.lock().unwrap() = Some(prefix.to_string());
+    }
+
     /// Whether `cmd` is the one to hold back; true once.
     pub(crate) fn take_hold(&self, cmd: &str) -> bool {
-        let mut slot = self.hold_answer.lock().unwrap();
-        if slot
-            .as_deref()
-            .is_some_and(|prefix| cmd.starts_with(prefix))
-        {
-            *slot = None;
-            return true;
-        }
-        false
+        take_matching(&self.hold_answer, cmd)
+    }
+
+    /// Whether `cmd` is the one to leave unanswered; true once.
+    pub(crate) fn take_drop(&self, cmd: &str) -> bool {
+        take_matching(&self.drop_answer, cmd)
     }
 
     pub fn set_answer_keepalive(&self, answer: bool) {

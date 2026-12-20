@@ -11,7 +11,7 @@ use crate::client::connect::AbortableRead;
 use crate::client::frames::MessageReader;
 use crate::client::handler::{HandlerGuard, LoxHandler};
 use crate::client::keepalive::read_timeout;
-use crate::client::pending::{PendingQueue, cmd_label, extract_ll_control};
+use crate::client::pending::{PendingQueue, Resolution, cmd_label, extract_ll_control};
 use crate::client::state::{Liveness, SharedState};
 use crate::client::visu::VisuQueue;
 use crate::client::writer::WriterMsg;
@@ -207,9 +207,14 @@ impl Reader {
         // A file in flight claims the next binary-file message; the handler
         // never sees a file it did not ask for itself.
         if MessageType::from_u8(msg_type) == Some(MessageType::BinaryFile) {
-            let waiter = lock(&self.pending).take_file();
-            if let Some(waiter) = waiter {
+            let mut queue = lock(&self.pending);
+            if let Some(waiter) = queue.take_file() {
+                drop(queue);
                 let _ = waiter.resp.send(file_result(&waiter.path, payload));
+                return Ok(());
+            }
+            if queue.take_late_file() {
+                debug!("dropping a file that arrived after its request timed out");
                 return Ok(());
             }
         }
@@ -251,6 +256,11 @@ impl Reader {
     fn settle_file(&self, control: Option<&str>, payload: &[u8]) -> bool {
         let mut queue = lock(&self.pending);
         let Some(path) = queue.file_path() else {
+            // A raw body after its request timed out: the file, late.
+            if control.is_none() && !queue.front_is_full() && queue.take_late_file() {
+                debug!("dropping a file that arrived after its request timed out");
+                return true;
+            }
             return false;
         };
         let refusal = match control {
@@ -308,14 +318,27 @@ impl Reader {
             }
             resolved
         };
-        let Some(resolved) = resolved else {
-            // No waiter: an unsolicited push, e.g. a status message as JSON.
-            self.shared
-                .metrics
-                .unsolicited_responses
-                .fetch_add(1, Ordering::Relaxed);
-            handler.guard_or_fail("on_json", |h| h.on_json(payload))?;
-            return Ok(());
+        let resolved = match resolved {
+            Some(Resolution::Answer(resolved)) => resolved,
+            Some(Resolution::Late) => {
+                debug!("dropping the late answer to a command that timed out");
+                return Ok(());
+            }
+            Some(Resolution::Lost) => {
+                return Err(Error::protocol(
+                    "cannot tell whether an answer belongs to a command that timed out or to \
+                     the next one; reconnecting",
+                ));
+            }
+            None => {
+                // No waiter: an unsolicited push, e.g. a status message as JSON.
+                self.shared
+                    .metrics
+                    .unsolicited_responses
+                    .fetch_add(1, Ordering::Relaxed);
+                handler.guard_or_fail("on_json", |h| h.on_json(payload))?;
+                return Ok(());
+            }
         };
 
         if !resolved.matched {
