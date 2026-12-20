@@ -453,6 +453,9 @@ pub struct FakeState {
     prog_file: Mutex<Option<(String, Vec<u8>)>>,
     /// Body served for `dev/fslist/prog/` instead of the generated listing.
     listing_override: Mutex<Option<Vec<u8>>>,
+    /// Prefix of the next command whose answer is held back and sent just
+    /// before the answer to the command after it: a late answer.
+    hold_answer: Mutex<Option<String>>,
 }
 
 impl FakeState {
@@ -477,6 +480,7 @@ impl FakeState {
             http_keys: Mutex::new(Vec::new()),
             prog_file: Mutex::new(None),
             listing_override: Mutex::new(None),
+            hold_answer: Mutex::new(None),
         })
     }
 
@@ -602,6 +606,25 @@ impl FakeState {
     /// accepts again.
     pub fn set_checktoken_refusal(&self, code: u16) {
         self.checktoken_refusal.store(code, Ordering::Relaxed);
+    }
+
+    /// Hold back the answer to the next command starting with `prefix` until
+    /// the next command arrives, then send both answers in order.
+    pub fn hold_answer_to(&self, prefix: &str) {
+        *self.hold_answer.lock().unwrap() = Some(prefix.to_string());
+    }
+
+    /// Whether `cmd` is the one to hold back; true once.
+    pub(crate) fn take_hold(&self, cmd: &str) -> bool {
+        let mut slot = self.hold_answer.lock().unwrap();
+        if slot
+            .as_deref()
+            .is_some_and(|prefix| cmd.starts_with(prefix))
+        {
+            *slot = None;
+            return true;
+        }
+        false
     }
 
     pub fn set_answer_keepalive(&self, answer: bool) {

@@ -114,6 +114,10 @@ pub struct ConnectConfig {
     /// Delay after a close code that will not clear within seconds (no free
     /// event slots, firmware update, login block).
     pub long_backoff_secs: u64,
+    /// How long a command or file request waits for its answer. One that runs
+    /// out fails with [`Error::Timeout`] and ends the session, which then
+    /// reconnects: answers are matched by order, so a late one would otherwise
+    /// reach the next caller.
     pub command_timeout_secs: u64,
     /// Reader idle window. Must exceed `keepalive_secs`; the window is widened
     /// automatically for the payload length a message header announces.

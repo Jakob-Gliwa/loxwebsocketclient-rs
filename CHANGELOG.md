@@ -32,6 +32,12 @@ file was introduced.
 
 ### Fixed
 
+- A command that times out now ends the session, which reconnects. Answers
+  are matched to waiters by order, so an answer that still came after its
+  waiter had given up went to the next caller, and every caller after that
+  got the answer meant for the one before, for the rest of the session: a
+  status query could return another output's state. Someone on the network
+  path could bring that about by stalling the stream, even over TLS.
 - The documentation of `get_with_token` claimed nothing read off plain `http`
   could be used again. The one-time hash is not bound to the path: someone on
   the network path can hold the request back and spend the hash on a request

@@ -367,6 +367,8 @@ struct Session {
     visu_salt: String,
     /// End the session once the frames `on_text` returned are written.
     close_after_write: bool,
+    /// An answer held back by [`FakeState::hold_answer_to`].
+    held: Option<Vec<Vec<u8>>>,
 }
 
 async fn run_session(mut stream: TcpStream, state: Arc<FakeState>, leftover: Vec<u8>) {
@@ -384,6 +386,7 @@ async fn run_session(mut stream: TcpStream, state: Arc<FakeState>, leftover: Vec
         visu_key_hex: random_hex(32),
         visu_salt: random_hex(8),
         close_after_write: false,
+        held: None,
     };
 
     let mut buf = leftover;
@@ -557,7 +560,18 @@ impl Session {
             frames.extend(ll_message(&control, &value, &code));
             return frames;
         }
-        self.reply(full, ll_body(&control, &value, &code))
+        let frames = self.reply(full, ll_body(&control, &value, &code));
+        if self.state.take_hold(&cmd) {
+            self.held = Some(frames);
+            return Vec::new();
+        }
+        match self.held.take() {
+            Some(mut late) => {
+                late.extend(frames);
+                late
+            }
+            None => frames,
+        }
     }
 
     /// A text answer, AES-encrypted and Base64-encoded when the command came
