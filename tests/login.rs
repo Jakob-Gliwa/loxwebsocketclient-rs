@@ -195,6 +195,16 @@ async fn getjwt_carries_a_derived_uuid_and_the_encoded_client_info() {
         .into_iter()
         .find(|c| c.label == "jdev/sys/getjwt")
         .expect("getjwt sent");
+    // The answer carries the token: over ws:// it must not come back readable.
+    assert!(getjwt.full, "getjwt went out as enc, not fenc");
+    let auth_steps = fake.state.commands();
+    assert!(
+        auth_steps
+            .iter()
+            .filter(|c| c.label != "jdev/sys/getjwt")
+            .all(|c| !c.full),
+        "only commands whose answer carries a token need fenc"
+    );
     let parts: Vec<&str> = getjwt.cmd.split('/').collect();
     assert_eq!(parts[6], expected_uuid, "{}", getjwt.cmd);
     assert_eq!(parts[7], "my%20app%2F1", "{}", getjwt.cmd);

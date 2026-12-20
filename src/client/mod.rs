@@ -1,6 +1,7 @@
 //! High-level `LoxClient` façade.
 
 mod connect;
+mod frames;
 mod handler;
 mod handshake;
 pub mod http;

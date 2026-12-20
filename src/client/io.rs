@@ -7,6 +7,7 @@
 
 use crate::client::ConnectConfig;
 use crate::client::connect::{Endpoints, split_ws, ws_connect};
+use crate::client::frames::MessageReader;
 use crate::client::handler::{ClientEvent, HandlerGuard, LoxHandler};
 use crate::client::handshake::Handshake;
 use crate::client::http::HttpClient;
@@ -26,7 +27,6 @@ use crate::crypto::{SaltState, SessionKeys, wrap_session_key};
 use crate::error::{Error, Result};
 use crate::metrics::ConnState;
 use bytes::Bytes;
-use fastwebsockets::FragmentCollectorRead;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
@@ -401,7 +401,7 @@ async fn session_once<H: LoxHandler>(
     };
 
     let (ws_read, mut ws_write, abort_reader) = split_ws(ws);
-    let mut ws_read = FragmentCollectorRead::new(ws_read);
+    let mut ws_read = MessageReader::new(ws_read);
 
     {
         let mut handshake = Handshake {

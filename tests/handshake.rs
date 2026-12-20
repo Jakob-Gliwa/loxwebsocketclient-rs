@@ -263,6 +263,19 @@ async fn a_token_close_to_expiry_is_refreshed() {
         refresh.code, "200",
         "the fake rejected the refresh token hash"
     );
+    // The answer carries the new token, so it has to come back encrypted.
+    assert!(refresh.full, "refreshjwt went out as enc, not fenc");
+
+    // The client opened the encrypted answer and took the extended lifetime.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while client.metrics().token_valid_until != Some(now + 30 + 3600) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the refreshed token was not applied: {:?}",
+            client.metrics().token_valid_until
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 
     let _ = common::within(15, "stop", client.stop()).await;
 }

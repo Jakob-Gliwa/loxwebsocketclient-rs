@@ -32,6 +32,8 @@ pub const SALT_BYTES: usize = 16;
 pub const SALT_MAX_AGE_SECONDS: u64 = 60 * 60;
 pub const SALT_MAX_USE_COUNT: u32 = 30;
 pub const CMD_ENCRYPT: &str = "jdev/sys/enc/";
+/// Full encryption: the Miniserver encrypts the answer as well.
+pub const CMD_FULL_ENCRYPT: &str = "jdev/sys/fenc/";
 
 /// AES session key and IV negotiated via `jdev/sys/keyexchange`.
 ///
@@ -101,10 +103,13 @@ impl SessionKeys {
     /// The result still carries the `salt/…` or `nextSalt/…` prefix the command
     /// was sent with.
     pub fn decrypt_control_response(&self, response: &str) -> Result<String> {
-        let encoded = response
-            .rsplit(CMD_ENCRYPT)
-            .next()
-            .ok_or_else(|| Error::crypto("missing enc prefix"))?;
+        let encoded = match response.rsplit_once(CMD_FULL_ENCRYPT) {
+            Some((_, blob)) => blob,
+            None => response
+                .rsplit(CMD_ENCRYPT)
+                .next()
+                .ok_or_else(|| Error::crypto("missing enc prefix"))?,
+        };
         // May still be percent-encoded from the wire.
         let decoded_pct = percent_encoding::percent_decode_str(encoded)
             .decode_utf8()
@@ -114,6 +119,25 @@ impl SessionKeys {
             .map_err(|e| Error::crypto(e.to_string()))?;
         let plain = aes_decrypt_zerobyte(&self.key, &self.iv, &encrypted)?;
         String::from_utf8(plain).map_err(|e| Error::crypto(e.to_string()))
+    }
+}
+
+impl SessionKeys {
+    /// The answer to a [`CMD_FULL_ENCRYPT`] command, decrypted.
+    ///
+    /// The Miniserver sends it as Base64 over AES with the session key and IV.
+    /// A plaintext LL envelope is handed back as it came: nothing secret is in
+    /// it, and refusing it would turn an error status into a decryption error.
+    pub fn open_full_response(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        let trimmed = payload.trim_ascii();
+        if trimmed.first() == Some(&b'{') {
+            return Ok(payload.to_vec());
+        }
+        let encoded = percent_encoding::percent_decode(trimmed).collect::<Vec<u8>>();
+        let encrypted = B64
+            .decode(encoded.trim_ascii())
+            .map_err(|e| Error::crypto(format!("fenc answer: {e}")))?;
+        aes_decrypt_zerobyte(&self.key, &self.iv, &encrypted)
     }
 }
 
@@ -229,6 +253,16 @@ impl SaltState {
     /// encoding is appended to the one output allocation. What used to be five
     /// allocations and a key schedule per command is now one allocation.
     pub fn encrypt(&mut self, keys: &SessionKeys, command: &str) -> Result<String> {
+        self.encrypt_as(keys, command, CMD_ENCRYPT)
+    }
+
+    /// [`Self::encrypt`] under `prefix`: [`CMD_ENCRYPT`] or [`CMD_FULL_ENCRYPT`].
+    pub fn encrypt_as(
+        &mut self,
+        keys: &SessionKeys,
+        command: &str,
+        prefix: &str,
+    ) -> Result<String> {
         self.fill_salted_plaintext(command);
         // Loxone's ZeroBytePadding: pad with 0x00 to the block size, and pad
         // nothing at all when the plaintext already ends on a boundary.
@@ -248,8 +282,8 @@ impl SaltState {
 
         // Worst case every Base64 byte needs escaping; over-reserving a few
         // hundred bytes is cheaper than a realloc mid-encode.
-        let mut out = String::with_capacity(CMD_ENCRYPT.len() + 3 * written);
-        out.push_str(CMD_ENCRYPT);
+        let mut out = String::with_capacity(prefix.len() + 3 * written);
+        out.push_str(prefix);
         percent_encode_base64(encoded, &mut out);
         Ok(out)
     }
@@ -548,6 +582,38 @@ mod tests {
         // Malformed prefixes are returned unchanged rather than truncated.
         assert_eq!(strip_salt_prefix("salt/only"), "salt/only");
         assert_eq!(strip_salt_prefix("nextSalt/a/b"), "nextSalt/a/b");
+    }
+
+    #[test]
+    fn a_full_encryption_answer_opens_and_plaintext_passes() {
+        let keys = SessionKeys::from_key_iv([0x21u8; 32], [0x43u8; 16]);
+        let body = br#"{"LL":{"control":"x","value":{"token":"t"},"Code":"200"}}"#;
+        let sealed = B64.encode(aes_encrypt_zerobyte(&keys.key, &keys.iv, body).unwrap());
+        assert_eq!(keys.open_full_response(sealed.as_bytes()).unwrap(), body);
+        // Percent-encoded and padded with whitespace: still opens.
+        let mut pct = String::new();
+        percent_encode_base64(&sealed, &mut pct);
+        assert_eq!(
+            keys.open_full_response(format!(" {pct}\n").as_bytes())
+                .unwrap(),
+            body
+        );
+        // A plaintext refusal is passed through untouched.
+        let refusal = br#"{"LL":{"control":"x","Code":"401"}}"#;
+        assert_eq!(keys.open_full_response(refusal).unwrap(), refusal);
+        assert!(keys.open_full_response(b"not base64 !").is_err());
+    }
+
+    #[test]
+    fn a_full_encryption_echo_decrypts_like_an_enc_echo() {
+        let keys = SessionKeys::from_key_iv([5u8; 32], [6u8; 16]);
+        let mut salt = SaltState::new();
+        let wire = salt
+            .encrypt_as(&keys, "jdev/sys/refreshjwt/h/u", CMD_FULL_ENCRYPT)
+            .unwrap();
+        assert!(wire.starts_with(CMD_FULL_ENCRYPT));
+        let plain = keys.decrypt_control_response(&wire).unwrap();
+        assert_eq!(strip_salt_prefix(&plain), "jdev/sys/refreshjwt/h/u");
     }
 
     #[test]

@@ -5,14 +5,16 @@
 //! below therefore only decide *what* to send; the write itself is awaited
 //! afterwards, outside the `select!`, where nothing can cancel it.
 
-use crate::auth::{CMD_GET_KEY, build_token_hash, cmd_get_visu_salt, cmd_kill_token};
+use crate::auth::{
+    CMD_GET_KEY, build_token_hash, cmd_get_visu_salt, cmd_kill_token, needs_full_encryption,
+};
 use crate::client::connect::{AbortHandle, WsWriteHalf};
 use crate::client::io::IoCommand;
 use crate::client::keepalive::{FILE_TIMEOUT_SECS, SHUTDOWN_COMMAND_TIMEOUT_SECS};
 use crate::client::pending::{FileWaiter, PendingQueue, cmd_label};
 use crate::client::state::{Liveness, SharedState};
 use crate::client::visu::{VisuPending, VisuQueue};
-use crate::crypto::{SaltState, SessionKeys};
+use crate::crypto::{CMD_ENCRYPT, CMD_FULL_ENCRYPT, SaltState, SessionKeys};
 use crate::error::{Error, Result};
 use crate::sync::lock;
 use bytes::Bytes;
@@ -293,7 +295,12 @@ impl Writer {
         cmd: String,
         resp: Option<oneshot::Sender<Result<Bytes>>>,
     ) -> Outgoing {
-        match self.salt.encrypt(&self.keys, &cmd) {
+        let prefix = if needs_full_encryption(&cmd) {
+            CMD_FULL_ENCRYPT
+        } else {
+            CMD_ENCRYPT
+        };
+        match self.salt.encrypt_as(&self.keys, &cmd, prefix) {
             Ok(encrypted) => {
                 let deadline = Instant::now() + self.cfg.command_timeout;
                 lock(&self.pending).push(cmd, encrypted.clone(), resp, deadline);

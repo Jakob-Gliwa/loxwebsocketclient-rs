@@ -215,6 +215,8 @@ pub struct CommandRecord {
     pub cmd: String,
     /// LL status code the fake answered with.
     pub code: String,
+    /// Sent as `jdev/sys/fenc/`, so the answer went back encrypted too.
+    pub full: bool,
 }
 
 /// The salt prefix a command was sent under.
