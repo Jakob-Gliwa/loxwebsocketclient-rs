@@ -50,16 +50,21 @@ async fn main() -> loxwebsocket::Result<()> {
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse().unwrap()))
         .init();
 
-    let url = env::var("LOX_URL").unwrap_or_else(|_| "http://127.0.0.1".into());
+    let url = env::var("LOX_URL").unwrap_or_else(|_| "https://127.0.0.1".into());
     let user = env::var("LOX_USER").expect("LOX_USER required");
     let pass = env::var("LOX_PASS").expect("LOX_PASS required");
 
-    let mut cfg = ConnectConfig::new(url, user, pass);
+    let mut cfg = ConnectConfig::new(url.clone(), user, pass);
+    // A Miniserver without TLS (Generation 1) is reached over http://.
+    cfg.allow_plaintext = url.starts_with("http://");
     cfg.tls = match env::var("LOX_TLS").as_deref() {
-        Ok("webpki") | Err(_) => TlsMode::WebPki,
+        Ok("cloud") | Err(_) => TlsMode::LoxoneCloud {
+            serial: env::var("LOX_SERIAL").ok(),
+        },
+        Ok("webpki") => TlsMode::WebPki,
         Ok("tofu") => TlsMode::PinOnFirstUse,
         Ok("insecure") => TlsMode::Insecure,
-        Ok(other) => panic!("LOX_TLS must be webpki, tofu or insecure, got {other:?}"),
+        Ok(other) => panic!("LOX_TLS must be cloud, webpki, tofu or insecure, got {other:?}"),
     };
 
     let client = LoxClient::connect(cfg, PrintHandler { values: 0 }).await?;
