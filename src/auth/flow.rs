@@ -25,8 +25,26 @@ pub const CMD_ENABLE_UPDATES: &str = "jdev/sps/enablebinstatusupdate";
 /// `getjwt` or `refreshjwt` would put the token on the wire in the clear, and
 /// anyone listening on the LAN could log in with it. `jdev/sys/fenc/` has the
 /// Miniserver encrypt the answer with the session key too.
+///
+/// Any spelling an application might send through `send_command` counts: the
+/// `dev/` form, whose answer is XML with the token in it, a leading slash, any
+/// letter case, and the deprecated `gettoken`.
 pub fn needs_full_encryption(cmd: &str) -> bool {
-    cmd.starts_with(CMD_REQUEST_TOKEN_JWT) || cmd.starts_with(CMD_REFRESH_TOKEN_JWT)
+    const TOKEN_COMMANDS: [&str; 3] = ["getjwt", "refreshjwt", "gettoken"];
+    let cmd = cmd.trim_start_matches('/');
+    let Some(rest) = strip_prefix_ignore_case(cmd, "jdev/sys/")
+        .or_else(|| strip_prefix_ignore_case(cmd, "dev/sys/"))
+    else {
+        return false;
+    };
+    let name = rest.split('/').next().unwrap_or_default();
+    TOKEN_COMMANDS.iter().any(|t| name.eq_ignore_ascii_case(t))
+}
+
+fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
 }
 
 /// Permission requested when acquiring a token.
@@ -354,6 +372,33 @@ pub fn build_token_hash(getkey_payload: &[u8], token: &LxToken) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_spelling_of_a_token_command_is_fully_encrypted() {
+        for cmd in [
+            "jdev/sys/getjwt/hash/user/4/uuid/info",
+            "dev/sys/getjwt/hash/user/4/uuid/info",
+            "/jdev/sys/getjwt/hash/user/4/uuid/info",
+            "JDEV/SYS/GETJWT/hash/user/4/uuid/info",
+            "jdev/sys/getJwt/hash/user/4/uuid/info",
+            "jdev/sys/refreshjwt/hash/user",
+            "dev/sys/RefreshJWT/hash/user",
+            "jdev/sys/gettoken/hash/user/4/uuid/info",
+        ] {
+            assert!(needs_full_encryption(cmd), "{cmd}");
+        }
+        for cmd in [
+            "jdev/sys/getkey2/user",
+            "jdev/sys/getjwtx/hash",
+            "jdev/sps/io/getjwt/on",
+            "jdev/sys/killtoken/hash/user",
+            "authwithtoken/hash/user",
+            "jdev/sys/",
+            "",
+        ] {
+            assert!(!needs_full_encryption(cmd), "{cmd}");
+        }
+    }
 
     #[test]
     fn ll_code_casing() {
