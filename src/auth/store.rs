@@ -176,8 +176,8 @@ impl FileTokenStore {
         // A sibling rather than a temp dir, so the rename below stays on one
         // filesystem and is therefore atomic.
         let tmp = self.path.with_extension("tmp");
-        // A leftover from an interrupted save would keep its old permissions,
-        // because `mode` only applies to a file this call creates.
+        // A leftover from an interrupted save would make the exclusive create
+        // below fail.
         let _ = fs::remove_file(&tmp);
 
         let record = format!(
@@ -231,17 +231,21 @@ impl TokenStore for FileTokenStore {
 #[cfg(unix)]
 fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
+    // `create_new` is O_CREAT|O_EXCL: it neither follows a symlink planted at
+    // the temporary's predictable name nor reuses a file someone else made.
     fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)
 }
 
 #[cfg(not(unix))]
 fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
-    fs::File::create(path)
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 #[cfg(unix)]
@@ -459,6 +463,21 @@ mod tests {
         let mode = fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert!(!tmp.exists(), "the temporary was renamed, not left behind");
+    }
+
+    /// What a local attacker racing the save would plant between the removal
+    /// of a leftover and the open: a symlink at the temporary's name.
+    #[cfg(unix)]
+    #[test]
+    fn the_temporary_is_never_opened_through_a_symlink() {
+        let dir = TempDir::new("symlink");
+        let elsewhere = dir.file("attacker-readable");
+        fs::write(&elsewhere, "").unwrap();
+        let tmp = dir.file("token.tmp");
+        std::os::unix::fs::symlink(&elsewhere, &tmp).unwrap();
+
+        assert!(create_private_file(&tmp).is_err());
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "");
     }
 
     #[test]

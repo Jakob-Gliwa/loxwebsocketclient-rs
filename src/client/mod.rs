@@ -383,7 +383,11 @@ impl<H: LoxHandler> LoxClient<H> {
     /// WebSocket; see [`Self::get_with_token`] for those.
     pub async fn fetch_file(&self, path: &str) -> Result<Bytes> {
         let path = path.trim_start_matches('/');
-        if path.is_empty() || path.starts_with("jdev/") || path.starts_with("dev/") {
+        let command = |prefix: &str| {
+            path.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        };
+        if path.is_empty() || command("jdev/") || command("dev/") {
             return Err(Error::protocol(format!(
                 "fetch_file wants a file path, got {path:?}"
             )));
@@ -437,9 +441,10 @@ impl<H: LoxHandler> LoxClient<H> {
     /// For the endpoints the WebSocket does not serve, chiefly the filesystem
     /// API (`dev/fslist/…`, `dev/fsget/…`). Each call fetches a fresh one-time
     /// key from `jdev/sys/getkey` and sends `?autht={hash}&user={user}`; the
-    /// Miniserver accepts that hash exactly once, so even over plain `http`
-    /// nothing read off the wire can be replayed, and the password never
-    /// travels. Size cap, timeout and redirect rules are those of
+    /// password never travels, and the token only as that hash. The hash is
+    /// not bound to the path, though: over plain `http` someone on the
+    /// network path can hold the request back and use the hash for a request
+    /// of their own, with this user's rights. Keep the default `https`. Size cap, timeout and redirect rules are those of
     /// [`HttpClient::get`]; an LL error envelope served with HTTP 200 becomes
     /// an [`Error::HttpStatus`] carrying the LL code.
     pub async fn get_with_token(
