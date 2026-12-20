@@ -56,7 +56,7 @@ LOX_URL=https://192.168.1.5 LOX_USER=admin LOX_PASS=secret \
   cargo run --example listen --release
 ```
 
-`LOX_TLS` accepts `cloud` (default; `LOX_SERIAL` pins the serial), `webpki`, `tofu` and `insecure`. A `http://` URL is accepted only for a Miniserver without TLS.
+`LOX_TLS` accepts `cloud` (default; `LOX_SERIAL` sets the serial), `webpki`, `tofu` and `insecure`. A `http://` URL is accepted only for a Miniserver without TLS.
 
 ## TLS
 
@@ -66,13 +66,29 @@ A Gen2 Miniserver presents a public Let's Encrypt certificate for `*.{serial}.dy
 
 | Variant | Verifies | Use for |
 |---|---|---|
-| `LoxoneCloud { serial }` (default, `serial: None`) | Full chain against the Mozilla root store, name against the Miniserver's serial | Miniservers reached by IP or local name |
+| `LoxoneCloud(LoxoneCloudOptions)` (default) | Full chain against the Mozilla root store, name against the Miniserver's serial | Miniservers reached by IP or local name |
 | `WebPki` | Full chain + the dialled hostname | Miniservers reached under a name their certificate carries |
 | `PinOnFirstUse` | Leaf SPKI, learned on first contact, enforced afterwards | Certificates no public root vouches for |
 | `Pinned { spki_sha256 }` | Leaf SPKI against an out-of-band fingerprint | As above, without a trust-on-first-use window |
 | `Insecure` | Nothing | Explicit opt-out; logs a warning |
 
-`LoxoneCloud` keeps working across certificate renewals, which happen every few months and may change the key a pin depends on. With `serial: None` it learns the serial from the first certificate that chains to a public root and carries a Loxone Cloud name; `LoxClient::miniserver_serial()` reports it, so an application can store it and configure it from then on. The serial is the twelve hex digits on the device and in Loxone Config; colons and dashes are ignored.
+`LoxoneCloud` keeps working across certificate renewals, which happen every few months and may change the key a pin depends on. Without a serial it learns it from the first certificate that chains to a public root and carries a Loxone Cloud name; `LoxClient::miniserver_serial()` reports it, so an application can store it and configure it from then on with `LoxoneCloudOptions::with_serial`. The serial is the twelve hex digits on the device and in Loxone Config; colons and dashes are ignored.
+
+### Miniservers without internet access
+
+A Miniserver that cannot reach Loxone does not renew its certificate, and after at most 90 days `LoxoneCloud` refuses it as expired. `LoxoneCloudOptions::with_expired` decides what happens then:
+
+| `ExpiredCertificates` | An expired certificate with the right chain and serial is accepted |
+|---|---|
+| `Reject` (default) | never |
+| `KnownKey` | only with the key of the last certificate that passed in full |
+| `KnownKeyOrFirstContact` | as `KnownKey`; with no key known yet, the first one, whose key is then learned |
+
+The known key is recorded on every connection whose certificate passes in full, so a renewal with a new key replaces it. `LoxClient::miniserver_spki()` reports it; store it with the serial and pass it back with `LoxoneCloudOptions::with_known_spki`, or it has to be learned again after a restart. Every connection that accepts an expired certificate logs a warning, and a certificate that is not valid yet is refused under every policy.
+
+With `KnownKey` the expiry date stops limiting one key: the one the Miniserver last proved with a valid certificate. `KnownKeyOrFirstContact` accepts, once, any key Loxone ever certified for the serial, including one from an older certificate; use it only for a Miniserver whose certificate had already expired before the application first connected.
+
+A Miniserver that was never online has no Loxone certificate at all; use `Pinned` with a certificate of your own, or `Insecure`.
 
 `PinOnFirstUse` is trust on first use: the pin comes from the first TLS handshake or from `jdev/sys/getcertificate`, both unauthenticated at that moment, and it lives in memory only.
 
