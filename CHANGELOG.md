@@ -18,6 +18,24 @@ file was introduced.
   `ws://` (`allow_plaintext`) an application sending another spelling got the
   token back readable on the wire. A plaintext XML LL envelope in answer to a
   fully encrypted command is passed through like a JSON one.
+- `FileTokenStore` creates its temporary file exclusively. It reopened a file
+  at the predictable `*.tmp` name without `O_EXCL`, so a local user who could
+  write to the token's directory could plant a symlink there and have the
+  token written into a file of their choosing.
+- `fetch_file` refuses command paths in any letter case, as it already did
+  for `jdev/` and `dev/`: it sends its path in plaintext, so a token command
+  in another spelling would have gone out readable over `ws://`.
+- `ExpiredCertificates::KnownKeyOrFirstContact` settles the serial before it
+  learns a key, so a connection racing it with another serial cannot leave its
+  key behind as the known one. Its documentation now says that without a
+  configured serial it accepts an expired certificate of any Miniserver once.
+
+### Fixed
+
+- The documentation of `get_with_token` claimed nothing read off plain `http`
+  could be used again. The one-time hash is not bound to the path: someone on
+  the network path can hold the request back and spend the hash on a request
+  of their own.
 
 ## [0.6.0] - 2026-12-20
 

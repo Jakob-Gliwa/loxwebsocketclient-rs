@@ -86,7 +86,7 @@ A Miniserver that cannot reach Loxone does not renew its certificate, and after 
 
 The known key is recorded on every connection whose certificate passes in full, so a renewal with a new key replaces it. `LoxClient::miniserver_spki()` reports it; store it with the serial and pass it back with `LoxoneCloudOptions::with_known_spki`, or it has to be learned again after a restart. Every connection that accepts an expired certificate logs a warning, and a certificate that is not valid yet is refused under every policy.
 
-With `KnownKey` the expiry date stops limiting one key: the one the Miniserver last proved with a valid certificate. `KnownKeyOrFirstContact` accepts, once, any key Loxone ever certified for the serial, including one from an older certificate; use it only for a Miniserver whose certificate had already expired before the application first connected.
+With `KnownKey` the expiry date stops limiting one key: the one the Miniserver last proved with a valid certificate. `KnownKeyOrFirstContact` accepts, once, any key Loxone ever certified for the serial, including one from an older certificate, and without a configured serial any expired Loxone certificate at all; use it only with the serial set, and only for a Miniserver whose certificate had already expired before the application first connected.
 
 A Miniserver that was never online has no Loxone certificate at all; use `Pinned` with a certificate of your own, or `Insecure`.
 

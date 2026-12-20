@@ -146,7 +146,8 @@ pub enum ExpiredCertificates {
     KnownKey,
     /// As [`KnownKey`](Self::KnownKey), and when no key is known yet, accept
     /// the first expired certificate and learn its key. That once accepts any
-    /// key Loxone ever certified for the serial.
+    /// key Loxone ever certified for the serial, and without a configured
+    /// serial for any Miniserver at all: configure the serial with it.
     KnownKeyOrFirstContact,
 }
 
@@ -554,6 +555,7 @@ impl LoxoneCloudVerifier {
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
         name: &ServerName<'_>,
+        serial: &str,
         ocsp_response: &[u8],
         refusal: rustls::Error,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
@@ -584,6 +586,9 @@ impl LoxoneCloudVerifier {
                     "accepting the Miniserver's expired certificate on first contact and \
                      learning its key; from now on only this key is accepted while expired"
                 );
+                // A racing connection may have settled another serial: then
+                // this key must not become the known one.
+                self.settle_serial(serial.to_owned())?;
                 *known = Some(presented);
             }
             Some(_) => {
@@ -672,8 +677,14 @@ impl ServerCertVerifier for LoxoneCloudVerifier {
                 Ok(verified)
             }
             Err(refusal) if is_expiry(&refusal) => {
-                let verified =
-                    self.verify_expired(end_entity, intermediates, &name, ocsp_response, refusal)?;
+                let verified = self.verify_expired(
+                    end_entity,
+                    intermediates,
+                    &name,
+                    &serial,
+                    ocsp_response,
+                    refusal,
+                )?;
                 self.settle_serial(serial)?;
                 Ok(verified)
             }
