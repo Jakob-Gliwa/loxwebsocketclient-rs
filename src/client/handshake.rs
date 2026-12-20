@@ -8,21 +8,23 @@
 use crate::auth::{
     CMD_ENABLE_UPDATES, CMD_GET_KEY, CMD_KEY_EXCHANGE, LxToken, REASON_PWD_CHANGE_REQUIRED,
     apply_valid_until, build_acquire_token_cmd, build_token_hash, cmd_auth_with_token, cmd_getkey2,
-    ll_status_error, ll_status_invalidates_token, parse_json, parse_token_response,
-    payload_ll_reason, payload_ll_status, require_ll_ok, token_request_refusal,
+    ll_status_error, ll_status_invalidates_token, needs_full_encryption, parse_json,
+    parse_token_response, payload_ll_reason, payload_ll_status, require_ll_ok,
+    token_request_refusal,
 };
 use crate::client::ConnectConfig;
 use crate::client::connect::{AbortableRead, WsWriteHalf};
+use crate::client::frames::MessageReader;
 use crate::client::handler::{HandlerGuard, LoxHandler};
 use crate::client::pending::cmd_label;
 use crate::client::reader::{dispatch_event, parse_close_code};
 use crate::client::reconnect::terminal_close;
 use crate::client::state::SharedState;
-use crate::crypto::{SaltState, SessionKeys};
+use crate::crypto::{CMD_ENCRYPT, CMD_FULL_ENCRYPT, SaltState, SessionKeys};
 use crate::error::{Error, Result};
 use crate::proto::{MessageType, WsBinHdr, parse_header};
 use bytes::Bytes;
-use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, Payload, WebSocketWrite};
+use fastwebsockets::{Frame, OpCode, Payload, WebSocketWrite};
 use tokio::time::{Duration, timeout};
 use tracing::{debug, warn};
 
@@ -39,7 +41,7 @@ const MAX_INTERLEAVED_FRAMES: usize = 64;
 
 /// Sequential request/response over the split halves.
 pub(crate) struct Handshake<'a, H> {
-    pub read: &'a mut FragmentCollectorRead<AbortableRead>,
+    pub read: &'a mut MessageReader<AbortableRead>,
     pub write: &'a mut WebSocketWrite<WsWriteHalf>,
     pub keys: &'a SessionKeys,
     pub salt: &'a mut SaltState,
@@ -191,10 +193,20 @@ impl<H: LoxHandler> Handshake<'_, H> {
     }
 
     /// Encrypted request/response with the configured command timeout.
+    ///
+    /// Commands whose answer carries a token go as `fenc`, and their answer is
+    /// decrypted here; see [`needs_full_encryption`].
     async fn request(&mut self, cmd: &str) -> Result<Bytes> {
-        let encrypted = self.salt.encrypt(self.keys, cmd)?;
+        let full = needs_full_encryption(cmd);
+        let prefix = if full { CMD_FULL_ENCRYPT } else { CMD_ENCRYPT };
+        let encrypted = self.salt.encrypt_as(self.keys, cmd, prefix)?;
         self.send_text(&encrypted).await?;
         let resp = self.read_payload(self.command_timeout()).await?;
+        let resp = if full {
+            Bytes::from(self.keys.open_full_response(&resp)?)
+        } else {
+            resp
+        };
         if tracing::enabled!(tracing::Level::TRACE) {
             // Never log LL.value: getkey2/getvisusalt carry the user key + salt.
             tracing::trace!(

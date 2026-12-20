@@ -19,6 +19,16 @@ pub const CMD_GET_VISUAL_PASSWD: &str = "jdev/sys/getvisusalt/";
 pub const CMD_KEY_EXCHANGE: &str = "jdev/sys/keyexchange/";
 pub const CMD_ENABLE_UPDATES: &str = "jdev/sps/enablebinstatusupdate";
 
+/// Whether `cmd`'s answer carries a token and must come back encrypted.
+///
+/// `jdev/sys/enc/` only encrypts the command: over plain `ws://` the answer to
+/// `getjwt` or `refreshjwt` would put the token on the wire in the clear, and
+/// anyone listening on the LAN could log in with it. `jdev/sys/fenc/` has the
+/// Miniserver encrypt the answer with the session key too.
+pub fn needs_full_encryption(cmd: &str) -> bool {
+    cmd.starts_with(CMD_REQUEST_TOKEN_JWT) || cmd.starts_with(CMD_REFRESH_TOKEN_JWT)
+}
+
 /// Permission requested when acquiring a token.
 ///
 /// The protocol document lists many permission bits, but only these two are

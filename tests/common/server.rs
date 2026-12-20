@@ -482,6 +482,7 @@ impl Session {
                 salted: wire.to_string(),
                 cmd: wire.to_string(),
                 code: "200".into(),
+                full: false,
             }));
             if wire == "data/LoxAPP3.json" {
                 let body = STRUCTURE_FILE_BODY.as_bytes();
@@ -502,7 +503,12 @@ impl Session {
             return ll_message(wire, "\"File not found!\"", "404");
         }
 
-        let (salted, control) = match wire.strip_prefix("jdev/sys/enc/") {
+        // `fenc` is `enc` whose answer comes back AES-encrypted as well.
+        let full = wire.starts_with("jdev/sys/fenc/");
+        let blob = wire
+            .strip_prefix("jdev/sys/enc/")
+            .or_else(|| wire.strip_prefix("jdev/sys/fenc/"));
+        let (salted, control) = match blob {
             Some(blob) => match self.decrypt_command(blob) {
                 Some(plain) => (plain, wire.to_string()),
                 None => {
@@ -520,6 +526,7 @@ impl Session {
             salted: salted.trim_end_matches('\0').to_string(),
             cmd: cmd.clone(),
             code: code.clone(),
+            full,
         }));
 
         let login = cmd.starts_with("jdev/sys/getjwt/") || cmd.starts_with("authwithtoken/");
@@ -531,7 +538,7 @@ impl Session {
                 r#"{{"LL":{{"control":"{}","value":"","Code":"401","reason":"{reason}"}}}}"#,
                 cmd_label(&cmd)
             );
-            return text_message(body.as_bytes());
+            return self.reply(full, body);
         }
         if cmd.starts_with("jdev/sys/killtoken/")
             && code == "200"
@@ -550,7 +557,20 @@ impl Session {
             frames.extend(ll_message(&control, &value, &code));
             return frames;
         }
-        ll_message(&control, &value, &code)
+        self.reply(full, ll_body(&control, &value, &code))
+    }
+
+    /// A text answer, AES-encrypted and Base64-encoded when the command came
+    /// as `fenc`, the way the Miniserver does it.
+    fn reply(&self, full: bool, body: String) -> Vec<Vec<u8>> {
+        if !full {
+            return text_message(body.as_bytes());
+        }
+        let (key, iv) = self.aes.expect("fenc needs a session key");
+        text_message(
+            B64.encode(aes_cbc_encrypt(&key, &iv, body.as_bytes()))
+                .as_bytes(),
+        )
     }
 
     fn on_key_exchange(&mut self, wire: &str, encoded: &str) -> Vec<Vec<u8>> {
@@ -796,9 +816,11 @@ impl Session {
 
 /// Loxone message with a JSON LL envelope: header frame plus text frame.
 fn ll_message(control: &str, value_json: &str, code: &str) -> Vec<Vec<u8>> {
-    let body =
-        format!(r#"{{"LL":{{"control":"{control}","value":{value_json},"Code":"{code}"}}}}"#);
-    text_message(body.as_bytes())
+    text_message(ll_body(control, value_json, code).as_bytes())
+}
+
+fn ll_body(control: &str, value_json: &str, code: &str) -> String {
+    format!(r#"{{"LL":{{"control":"{control}","value":{value_json},"Code":"{code}"}}}}"#)
 }
 
 /// Type-2 event table: the 8-byte header frame, then the records.
@@ -889,6 +911,21 @@ fn aes_cbc_decrypt(key: &[u8; 32], iv: &[u8; 16], ciphertext: &[u8]) -> Option<V
         buf.pop();
     }
     Some(buf)
+}
+
+/// The other direction, for `fenc` answers: zero-padded to the block size.
+fn aes_cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+    use aes::cipher::KeyIvInit;
+    use aes::cipher::block::BlockModeEncrypt;
+    use aes::cipher::block_padding::NoPadding;
+
+    let mut buf = plain.to_vec();
+    buf.resize(plain.len().next_multiple_of(16), 0);
+    let len = buf.len();
+    cbc::Encryptor::<aes::Aes256>::new(key.into(), iv.into())
+        .encrypt_padded::<NoPadding>(&mut buf, len)
+        .expect("block-aligned");
+    buf
 }
 
 fn digest_upper_hex(alg: HashAlgName, data: &[u8]) -> String {

@@ -10,7 +10,7 @@
 //! queue order matches the wire order and FIFO pop is correct even when
 //! commands are pipelined.
 
-use crate::crypto::{CMD_ENCRYPT, SessionKeys, strip_salt_prefix};
+use crate::crypto::{CMD_ENCRYPT, CMD_FULL_ENCRYPT, SessionKeys, strip_salt_prefix};
 use crate::error::{Error, Result};
 use bytes::Bytes;
 use std::collections::VecDeque;
@@ -52,6 +52,8 @@ pub(crate) struct Resolved {
     pub resp: Option<oneshot::Sender<Result<Bytes>>>,
     /// `false` when `LL.control` disagreed with `plaintext_cmd`.
     pub matched: bool,
+    /// Sent as `fenc`: the answer is encrypted and has to be opened first.
+    pub full: bool,
     /// Decoded `LL.control`, populated only when the echo had to be decrypted —
     /// that is, on the mismatch path where the warning needs it.
     pub actual: Option<String>,
@@ -112,6 +114,14 @@ impl PendingQueue {
     }
 
     /// Path of the file in flight, if any.
+    /// Whether the oldest waiter expects an encrypted (`fenc`) answer, which
+    /// carries no readable `LL.control` to correlate by.
+    pub fn front_is_full(&self) -> bool {
+        self.entries
+            .front()
+            .is_some_and(|e| e.wire_cmd.starts_with(CMD_FULL_ENCRYPT))
+    }
+
     pub fn file_path(&self) -> Option<&str> {
         self.file.as_ref().map(|f| f.path.as_str())
     }
@@ -176,6 +186,7 @@ impl PendingQueue {
     /// costs — which is why `keys` is needed at all.
     pub fn resolve(&mut self, control: Option<&str>, keys: &SessionKeys) -> Option<Resolved> {
         let entry = self.entries.pop_front()?;
+        let full = entry.wire_cmd.starts_with(CMD_FULL_ENCRYPT);
         let (matched, actual) = match control {
             None => (true, None),
             Some(ctrl) if canonical(ctrl) == canonical(&entry.wire_cmd) => (true, None),
@@ -194,6 +205,7 @@ impl PendingQueue {
             plaintext_cmd: entry.plaintext_cmd,
             resp: entry.resp,
             matched,
+            full,
             actual,
         })
     }
@@ -415,7 +427,7 @@ pub fn extract_ll_control(payload: &[u8]) -> Option<&str> {
 /// Encrypted commands are echoed as their `jdev/sys/enc/…` blob; decrypting is
 /// the only way to correlate them, and it also strips the salt prefix.
 pub(crate) fn decode_control(control: &str, keys: &SessionKeys) -> Option<String> {
-    if control.contains(CMD_ENCRYPT) {
+    if control.contains(CMD_ENCRYPT) || control.contains(CMD_FULL_ENCRYPT) {
         let plain = keys.decrypt_control_response(control).ok()?;
         Some(strip_salt_prefix(&plain).to_string())
     } else {
