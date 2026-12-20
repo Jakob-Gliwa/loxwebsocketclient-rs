@@ -126,11 +126,12 @@ impl SessionKeys {
     /// The answer to a [`CMD_FULL_ENCRYPT`] command, decrypted.
     ///
     /// The Miniserver sends it as Base64 over AES with the session key and IV.
-    /// A plaintext LL envelope is handed back as it came: nothing secret is in
-    /// it, and refusing it would turn an error status into a decryption error.
+    /// A plaintext LL envelope, JSON or XML, is handed back as it came:
+    /// nothing secret is in it, and refusing it would turn an error status
+    /// into a decryption error. Base64 never starts with either character.
     pub fn open_full_response(&self, payload: &[u8]) -> Result<Vec<u8>> {
         let trimmed = payload.trim_ascii();
-        if trimmed.first() == Some(&b'{') {
+        if matches!(trimmed.first(), Some(b'{' | b'<')) {
             return Ok(payload.to_vec());
         }
         let encoded = percent_encoding::percent_decode(trimmed).collect::<Vec<u8>>();
@@ -601,6 +602,8 @@ mod tests {
         // A plaintext refusal is passed through untouched.
         let refusal = br#"{"LL":{"control":"x","Code":"401"}}"#;
         assert_eq!(keys.open_full_response(refusal).unwrap(), refusal);
+        let xml_refusal = br#"<LL control="x" value="" Code="401"/>"#;
+        assert_eq!(keys.open_full_response(xml_refusal).unwrap(), xml_refusal);
         assert!(keys.open_full_response(b"not base64 !").is_err());
     }
 

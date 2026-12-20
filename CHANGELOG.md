@@ -9,6 +9,16 @@ file was introduced.
 
 ## [Unreleased]
 
+### Security
+
+- Every spelling of a token command now goes as `jdev/sys/fenc/` through
+  `send_command`: the `dev/` form, whose XML answer carries the token too, a
+  leading slash, any letter case, and the deprecated `gettoken`. Before, only
+  the exact `jdev/sys/getjwt/` and `jdev/sys/refreshjwt/` were, so over plain
+  `ws://` (`allow_plaintext`) an application sending another spelling got the
+  token back readable on the wire. A plaintext XML LL envelope in answer to a
+  fully encrypted command is passed through like a JSON one.
+
 ## [0.6.0] - 2026-12-20
 
 ### Added
