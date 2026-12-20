@@ -28,8 +28,10 @@ pub fn unpack_config(payload: &[u8]) -> Result<Vec<u8>> {
 
 /// The newest configuration file named in a `/dev/fslist/prog/` listing.
 ///
-/// Picks the highest `sps_<version>_<timestamp>` (compared numerically, version
-/// first) among the `.zip` and `.LoxCC` entries; on an exact tie `.zip` wins.
+/// Picks the highest `sps_<version>_<timestamp>` among the `.zip` and `.LoxCC`
+/// entries, compared numerically, timestamp first: restoring an older project
+/// deploys a lower version with a newer timestamp, and that is the active one.
+/// On an equal timestamp the higher version wins; on an exact tie `.zip` wins.
 /// Returns the bare file name.
 ///
 /// # Errors

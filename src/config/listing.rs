@@ -5,7 +5,10 @@ use crate::error::{Error, Result};
 /// The most recent configuration file in a `/prog` directory listing.
 ///
 /// There is no fixed-name pointer to the active configuration (confirmed with
-/// Loxone), so the newest is picked by `(version, timestamp)`. Matched over the
+/// Loxone), so the newest is picked by `(timestamp, version)`. The timestamp
+/// comes first because it records when the file was saved or deployed, while
+/// the project version does not reliably rise: restoring an older project
+/// deploys a lower version with a newer timestamp. Matched over the
 /// raw bytes because the listing declares no charset and the pattern is pure
 /// ASCII: not decoding at all removes the question entirely.
 pub(crate) fn select_newest_config(listing: &[u8]) -> Result<String> {
@@ -13,7 +16,7 @@ pub(crate) fn select_newest_config(listing: &[u8]) -> Result<String> {
         .map(|(whole, version, timestamp)| {
             // The filename is a real third key: on an exact tie ".zip" beats
             // ".LoxCC", which is what a fresh upload produces.
-            (numeric_key(version), numeric_key(timestamp), whole)
+            (numeric_key(timestamp), numeric_key(version), whole)
         })
         .max();
 
@@ -104,25 +107,36 @@ Music.json
         );
     }
 
+    /// After restoring an older project the higher version is the older
+    /// deployment (the case loxInFlux's loader regression test guards).
     #[test]
-    fn versions_compare_numerically_and_not_as_text() {
+    fn the_timestamp_decides_over_the_version() {
+        let listing = b"sps_9999_20260727223718.zip\nsps_0272_20260727223721.LoxCC\n";
+        assert_eq!(
+            select_newest_config(listing).unwrap(),
+            "sps_0272_20260727223721.LoxCC"
+        );
+    }
+
+    #[test]
+    fn numbers_compare_numerically_and_not_as_text() {
+        let listing = b"sps_1_9.zip\nsps_1_10.zip\n";
+        assert_eq!(select_newest_config(listing).unwrap(), "sps_1_10.zip");
+        // On an equal timestamp the version decides, numerically too.
         let listing = b"sps_9_20260101000000.zip\nsps_10_20260101000000.zip\n";
         assert_eq!(
             select_newest_config(listing).unwrap(),
             "sps_10_20260101000000.zip"
         );
-        // The same for the timestamp.
-        let listing = b"sps_1_9.zip\nsps_1_10.zip\n";
-        assert_eq!(select_newest_config(listing).unwrap(), "sps_1_10.zip");
     }
 
     #[test]
     fn leading_zeros_do_not_change_the_order() {
-        let listing = b"sps_0252_20260430003125.zip\nsps_252_20260430003124.zip\n";
-        // Same version; the first has the later timestamp.
+        let listing = b"sps_0253_20260430003125.zip\nsps_252_020260430003125.zip\n";
+        // Same timestamp once the zero is stripped; 253 beats 252.
         assert_eq!(
             select_newest_config(listing).unwrap(),
-            "sps_0252_20260430003125.zip"
+            "sps_0253_20260430003125.zip"
         );
     }
 
@@ -139,10 +153,10 @@ Music.json
     #[test]
     fn an_absurdly_long_number_does_not_overflow() {
         let huge = "9".repeat(25);
-        let listing = format!("sps_1_2.zip\nsps_{huge}_1.zip\n");
+        let listing = format!("sps_1_2.zip\nsps_1_{huge}.zip\nsps_{huge}_1.zip\n");
         assert_eq!(
             select_newest_config(listing.as_bytes()).unwrap(),
-            format!("sps_{huge}_1.zip")
+            format!("sps_1_{huge}.zip")
         );
     }
 
