@@ -9,6 +9,8 @@ file was introduced.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
 ### Security
 
 - The connect handshake no longer sends the user's password. `jdev/sys/getPublicKey`
@@ -242,7 +244,8 @@ file was introduced.
 
 Initial release.
 
-[Unreleased]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.2.0...v0.3.0
