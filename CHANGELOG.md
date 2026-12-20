@@ -9,6 +9,16 @@ file was introduced.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-20
+
+### Fixed
+
+- `select_newest_config`, and with it `LoxClient::config_xml`, picks the
+  configuration by timestamp first and version second. Sorting by version
+  first chose the wrong file after restoring an older project, which deploys a
+  lower version with a newer timestamp: `sps_9999_…` from before the restore
+  won over the `sps_0272_…` just deployed.
+
 ## [0.4.0] - 2026-12-20
 
 ### Security
@@ -244,7 +254,8 @@ file was introduced.
 
 Initial release.
 
-[Unreleased]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.3.0...v0.3.1
