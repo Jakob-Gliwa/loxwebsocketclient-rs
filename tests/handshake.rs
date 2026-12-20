@@ -381,3 +381,20 @@ async fn check_token_round_trips_through_the_command_path() {
         .expect("stop");
     assert_eq!(TEST_USER, "admin");
 }
+
+/// Plain `http://` is an opt-in: without it the client refuses before it opens
+/// a single connection, so nothing goes over the wire unencrypted.
+#[tokio::test]
+async fn plain_http_is_refused_without_the_opt_in() {
+    let fake = FakeMiniserver::start_default().await;
+    let mut cfg = common::test_config(&fake);
+    cfg.allow_plaintext = false;
+    let (handler, _events) = RecordingHandler::new();
+    let err = common::within(10, "connect", LoxClient::connect(cfg, handler))
+        .await
+        .expect_err("http:// without allow_plaintext");
+    assert!(matches!(err, Error::PlaintextNotAllowed), "{err:?}");
+    assert!(err.is_terminal());
+    assert_eq!(fake.state.session_count(), 0);
+    assert!(fake.state.http_gets().is_empty());
+}

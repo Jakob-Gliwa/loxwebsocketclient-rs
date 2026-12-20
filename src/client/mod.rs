@@ -73,14 +73,24 @@ pub const MAX_PENDING_COMMANDS: usize = 32;
 /// The `Debug` implementation redacts the password.
 #[derive(Clone)]
 pub struct ConnectConfig {
-    /// HTTP(S) base URL of the Miniserver, e.g. `http://192.168.1.5` or bare host.
+    /// Base URL of the Miniserver, e.g. `https://192.168.1.5`, or a bare host,
+    /// which means `https://`. A `http://` URL needs
+    /// [`allow_plaintext`](Self::allow_plaintext).
     pub loxone_url: String,
     pub username: String,
     pub password: String,
     /// Certificate verification policy for HTTPS / WSS. Defaults to
-    /// [`TlsMode::WebPki`]; local Miniservers reached by IP usually need
-    /// [`TlsMode::PinOnFirstUse`].
+    /// [`TlsMode::LoxoneCloud`] learning the serial, which verifies a Gen2
+    /// Miniserver reached by IP without trusting anything on first use.
     pub tls: TlsMode,
+    /// Permit a `http://` URL: WebSocket and HTTP without TLS. `false` by
+    /// default, and refused with [`Error::PlaintextNotAllowed`].
+    ///
+    /// Only for Miniservers without TLS (Generation 1). The login stays
+    /// encrypted at the application layer, but everything else on the
+    /// connection, the configuration download included, can be read on the
+    /// network path.
+    pub allow_plaintext: bool,
     /// Send `enablebinstatusupdate` after auth.
     pub receive_updates: bool,
     /// Abort instead of reconnecting when the Miniserver reports the connection
@@ -143,6 +153,7 @@ impl std::fmt::Debug for ConnectConfig {
             .field("username", &self.username)
             .field("password", &Redacted(self.password.len()))
             .field("tls", &self.tls)
+            .field("allow_plaintext", &self.allow_plaintext)
             .field("receive_updates", &self.receive_updates)
             .field("local_only", &self.local_only)
             .field("max_reconnect_attempts", &self.max_reconnect_attempts)
@@ -164,7 +175,8 @@ impl std::fmt::Debug for ConnectConfig {
 }
 
 impl ConnectConfig {
-    /// Configuration with library defaults, including [`TlsMode::WebPki`].
+    /// Configuration with library defaults: TLS, verified with
+    /// [`TlsMode::LoxoneCloud`].
     pub fn new(
         loxone_url: impl Into<String>,
         username: impl Into<String>,
@@ -175,6 +187,7 @@ impl ConnectConfig {
             username: username.into(),
             password: password.into(),
             tls: TlsMode::default(),
+            allow_plaintext: false,
             receive_updates: true,
             local_only: false,
             max_reconnect_attempts: 0,
@@ -271,6 +284,13 @@ impl<H: LoxHandler> LoxClient<H> {
         // Built here rather than in the supervisor so the HttpClient handed
         // out by `http()` shares the session's TlsContext and certificate pin.
         let setup = Endpoints::from_loxone_url(&cfg.loxone_url)
+            .and_then(|endpoints| {
+                if endpoints.use_tls || cfg.allow_plaintext {
+                    Ok(endpoints)
+                } else {
+                    Err(Error::PlaintextNotAllowed)
+                }
+            })
             .and_then(|endpoints| TlsContext::new(cfg.tls.clone()).map(|tls| (endpoints, tls)));
         let http = setup
             .as_ref()
@@ -333,6 +353,14 @@ impl<H: LoxHandler> LoxClient<H> {
     /// [`HttpClient::get`] for files such as `data/LoxAPP3.json`.
     pub fn http(&self) -> &HttpClient {
         &self.http
+    }
+
+    /// The Miniserver's serial number, as configured in
+    /// [`TlsMode::LoxoneCloud`] or learned from its certificate on the first
+    /// connection. Persist a learned one and configure it next time, and not
+    /// even the first connection has to take the certificate on trust.
+    pub fn miniserver_serial(&self) -> Option<String> {
+        self.http.tls().serial()
     }
 
     /// Download a file such as `data/LoxAPP3.json` over the WebSocket.
@@ -687,7 +715,8 @@ mod tests {
     #[test]
     fn defaults_are_internally_consistent() {
         let cfg = ConnectConfig::new("host", "u", "p");
-        assert!(matches!(cfg.tls, TlsMode::WebPki));
+        assert_eq!(cfg.tls, TlsMode::LoxoneCloud { serial: None });
+        assert!(!cfg.allow_plaintext);
         assert_eq!(cfg.token_permission, TokenPermission::App);
         // A quiet but healthy connection must survive at least one keepalive
         // round trip before the reader gives up on it.

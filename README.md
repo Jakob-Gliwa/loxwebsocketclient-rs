@@ -24,7 +24,7 @@ Targets Miniserver firmware v15 and newer; the legacy `gettoken` / `refreshtoken
 ## Quick start
 
 ```rust
-use loxwebsocket::{ConnectConfig, LoxClient, LoxHandler, LoxoneUuid, TlsMode};
+use loxwebsocket::{ConnectConfig, LoxClient, LoxHandler, LoxoneUuid};
 
 struct PrintHandler;
 
@@ -36,10 +36,9 @@ impl LoxHandler for PrintHandler {
 
 #[tokio::main]
 async fn main() -> loxwebsocket::Result<()> {
-    let mut cfg = ConnectConfig::new("https://192.168.1.5", "user", "pass");
-    // A Miniserver reached by IP presents a CloudDNS certificate that WebPKI
-    // cannot validate; pin it on first use instead.
-    cfg.tls = TlsMode::PinOnFirstUse;
+    // TLS by default; the certificate is verified against the Miniserver's
+    // serial number, so reaching it by IP needs no pinning (see TLS below).
+    let cfg = ConnectConfig::new("192.168.1.5", "user", "pass");
 
     let client = LoxClient::connect(cfg, PrintHandler).await?;
     println!("state = {}", client.state()); // ConnState::Connected
@@ -53,34 +52,35 @@ async fn main() -> loxwebsocket::Result<()> {
 ### Example binary
 
 ```bash
-LOX_URL=https://192.168.1.5 LOX_USER=admin LOX_PASS=secret LOX_TLS=tofu \
+LOX_URL=https://192.168.1.5 LOX_USER=admin LOX_PASS=secret \
   cargo run --example listen --release
 ```
 
-`LOX_TLS` accepts `webpki` (default), `tofu` and `insecure`.
+`LOX_TLS` accepts `cloud` (default; `LOX_SERIAL` pins the serial), `webpki`, `tofu` and `insecure`. A `http://` URL is accepted only for a Miniserver without TLS.
 
 ## TLS
 
-Certificate verification is **on** by default. `TlsMode` selects the policy:
+The client speaks TLS by default: a bare host means `https://`, and a `http://` URL is refused with `Error::PlaintextNotAllowed` unless `ConnectConfig::allow_plaintext` is set. That is meant for Generation 1 Miniservers, which have no TLS; on them everything but the login can be read on the network path.
+
+A Gen2 Miniserver presents a public Let's Encrypt certificate for `*.{serial}.dyndns.loxonecloud.com`, so it can be verified properly even when reached by IP. `TlsMode` selects the policy:
 
 | Variant | Verifies | Use for |
 |---|---|---|
-| `WebPki` (default) | Full chain + hostname against the Mozilla root store | Miniservers reached under their real DNS name |
-| `PinOnFirstUse` | Leaf SPKI, learned on first contact, enforced afterwards | Local Miniservers reached by IP |
-| `Pinned { spki_sha256 }` | Leaf SPKI against an out-of-band fingerprint | Anything that must not have a trust-on-first-use window |
+| `LoxoneCloud { serial }` (default, `serial: None`) | Full chain against the Mozilla root store, name against the Miniserver's serial | Miniservers reached by IP or local name |
+| `WebPki` | Full chain + the dialled hostname | Miniservers reached under a name their certificate carries |
+| `PinOnFirstUse` | Leaf SPKI, learned on first contact, enforced afterwards | Certificates no public root vouches for |
+| `Pinned { spki_sha256 }` | Leaf SPKI against an out-of-band fingerprint | As above, without a trust-on-first-use window |
 | `Insecure` | Nothing | Explicit opt-out; logs a warning |
 
-Caveats worth knowing before choosing a pin mode:
+`LoxoneCloud` keeps working across certificate renewals, which happen every few months and may change the key a pin depends on. With `serial: None` it learns the serial from the first certificate that chains to a public root and carries a Loxone Cloud name; `LoxClient::miniserver_serial()` reports it, so an application can store it and configure it from then on. The serial is the twelve hex digits on the device and in Loxone Config; colons and dashes are ignored.
 
-- `PinOnFirstUse` is trust on first use. The pin comes either from the first TLS handshake or from `jdev/sys/getcertificate`, both unauthenticated at that moment, so an attacker present during the very first connect gets their own key pinned. Only `Pinned` closes that window.
-- Chain validation against the *Loxone Root Certificate* is deliberately **not** implemented. The pin modes check the leaf public key; the chain is parsed and logged, never trusted.
-- The pin modes also skip hostname verification, because the certificate name (`{ip}.{snr}.dyndns.loxonecloud.com`) practically never matches the address dialled.
+`PinOnFirstUse` is trust on first use: the pin comes from the first TLS handshake or from `jdev/sys/getcertificate`, both unauthenticated at that moment, and it lives in memory only.
 
 ### Credentials on the wire
 
 The connect handshake never sends the password in the clear: `jdev/sys/getPublicKey` and `jdev/sys/getcertificate` go out without credentials, and the login itself runs as an RSA/AES-encrypted token exchange over the WebSocket, even on plain `ws://`.
 
-`HttpClient::get` with `credentials` is the exception you opt into; `LoxClient::get_with_token` and `config_xml` need no password at all. Its `credentials` travel as HTTP Basic Auth, which over `http://` anyone on the network path can read. On a Gen2 Miniserver use `https://` with `PinOnFirstUse` or `Pinned` whenever credentials are involved; Gen1 Miniservers have no TLS, so there Basic Auth is always readable on the LAN.
+`HttpClient::get` with `credentials` is the exception you opt into; `LoxClient::get_with_token` and `config_xml` need no password at all. Its `credentials` travel as HTTP Basic Auth, which over `http://` anyone on the network path can read. On a Gen2 Miniserver keep the default `https://`; Gen1 Miniservers have no TLS, so there Basic Auth is always readable on the LAN.
 
 ## Files from the Miniserver
 
@@ -138,7 +138,7 @@ let cfg = ConnectConfig {
     // A graceful stop kills the token by default, which would leave the store
     // holding something already dead.
     kill_token_on_stop: false,
-    ..ConnectConfig::new("http://192.168.1.5", "user", "pass")
+    ..ConnectConfig::new("https://192.168.1.5", "user", "pass")
 }
 .with_token_store(Arc::new(FileTokenStore::new("/var/lib/myapp/lox_token.cfg")));
 ```
@@ -312,7 +312,7 @@ src/
   client/
     mod.rs        # LoxClient façade, ConnectConfig
     connect.rs    # TCP/TLS + WebSocket upgrade, split_ws
-    tls.rs        # TlsMode, SPKI pinning, certificate parsing
+    tls.rs        # TlsMode, Loxone Cloud verification, SPKI pinning
     http.rs       # cold-path GETs, ApiInfo
     io.rs         # supervisor: session loop, preflight, reconnect policy
     handshake.rs  # keyexchange, auth, enablebinstatusupdate

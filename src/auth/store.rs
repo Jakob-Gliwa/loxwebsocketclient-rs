@@ -92,7 +92,7 @@ const MAGIC: &str = "loxwebsocket-token 1";
 ///     // A graceful stop kills the token by default, which would leave the
 ///     // store holding something already dead.
 ///     kill_token_on_stop: false,
-///     ..ConnectConfig::new("http://192.168.1.5", "user", "pass")
+///     ..ConnectConfig::new("https://192.168.1.5", "user", "pass")
 /// }
 /// .with_token_store(Arc::new(FileTokenStore::new("/var/lib/myapp/lox_token.cfg")));
 /// ```

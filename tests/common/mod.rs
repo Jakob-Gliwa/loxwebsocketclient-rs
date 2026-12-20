@@ -805,6 +805,8 @@ impl Drop for FakeMiniserver {
 /// Keepalive is effectively disabled; the liveness tests turn it back on.
 pub fn test_config(fake: &FakeMiniserver) -> ConnectConfig {
     let mut cfg = ConnectConfig::new(fake.url(), TEST_USER, TEST_PASSWORD);
+    // The fake speaks no TLS.
+    cfg.allow_plaintext = true;
     cfg.connect_delay_secs = 0;
     cfg.long_backoff_secs = 2;
     cfg.command_timeout_secs = 5;

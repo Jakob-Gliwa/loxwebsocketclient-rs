@@ -93,6 +93,11 @@ pub struct HttpClient {
 }
 
 impl HttpClient {
+    /// The TLS settings and learned state (pin, serial) this client uses.
+    pub fn tls(&self) -> &TlsContext {
+        &self.tls
+    }
+
     /// Bind the cold-path client to `endpoints` using `tls` for HTTPS.
     pub fn new(endpoints: &Endpoints, tls: TlsContext) -> Self {
         let default_port = if endpoints.use_tls { 443 } else { 80 };

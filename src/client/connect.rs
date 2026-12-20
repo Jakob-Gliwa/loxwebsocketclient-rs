@@ -125,11 +125,11 @@ pub struct Endpoints {
 }
 
 impl Endpoints {
-    /// Derive endpoints from a Miniserver URL; a bare host defaults to `http`.
+    /// Derive endpoints from a Miniserver URL; a bare host means `https`.
     pub fn from_loxone_url(loxone_url: &str) -> Result<Self> {
         let mut url_str = loxone_url.trim().to_string();
         if !url_str.starts_with("http://") && !url_str.starts_with("https://") {
-            url_str = format!("http://{url_str}");
+            url_str = format!("https://{url_str}");
         }
         let url = Url::parse(&url_str).map_err(|e| Error::protocol(e.to_string()))?;
         let host = url
@@ -219,4 +219,20 @@ fn configure_ws(mut ws: WebSocket<WsStream>) -> WebSocket<WsStream> {
     ws.set_auto_pong(true);
     ws.set_writev(true);
     ws
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_host_means_tls() {
+        let e = Endpoints::from_loxone_url("192.168.1.5").unwrap();
+        assert!(e.use_tls);
+        assert_eq!(e.ws_url, "wss://192.168.1.5:443/ws/rfc6455");
+
+        let e = Endpoints::from_loxone_url("http://192.168.1.5").unwrap();
+        assert!(!e.use_tls, "an explicit http:// is taken at its word");
+        assert_eq!(e.ws_url, "ws://192.168.1.5:80/ws/rfc6455");
+    }
 }
