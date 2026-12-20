@@ -98,7 +98,13 @@ async fn an_xml_ll_refusal_for_a_file_is_an_error() {
 async fn fetch_file_refuses_commands() {
     let fake = FakeMiniserver::start_default().await;
     let client = connected(&fake).await;
-    for cmd in ["jdev/sps/io/x/On", "dev/fslist/prog/", ""] {
+    for cmd in [
+        "jdev/sps/io/x/On",
+        "dev/fslist/prog/",
+        "JDEV/sys/getjwt/x",
+        "/Dev/sys/getjwt/x",
+        "",
+    ] {
         assert!(client.fetch_file(cmd).await.is_err(), "{cmd:?}");
     }
     client.stop().await.expect("stop");
