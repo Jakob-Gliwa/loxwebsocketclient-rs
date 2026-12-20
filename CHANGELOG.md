@@ -24,6 +24,10 @@ file was introduced.
 
 ### Fixed
 
+- `stop()` no longer stalls for three seconds on `killtoken`. A Gen2
+  Miniserver answers a kill of the session's own token by closing the socket
+  instead of replying; the client waited for the reply, then logged the kill
+  as failed although it had taken effect. It now treats the close as success.
 - Estimated message headers were not recognised. The Miniserver flags them
   with info byte `0x80`, the client checked `0x01`, so it took the exact
   header that follows for the payload and lost the message; seen with
