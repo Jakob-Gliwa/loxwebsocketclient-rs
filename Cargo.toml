@@ -46,6 +46,8 @@ thiserror = "2"
 tracing = "0.1"
 bytes = "1"
 getrandom = { version = "0.4", features = ["sys_rng"] }
+# Seeded hash for the UUID maps in `collect`: keys come off the wire.
+foldhash = { version = "0.2", default-features = false }
 url = "2"
 hex = "0.4"
 # `config` feature: unpacking the Miniserver's configuration (`LoxClient::config_xml`).

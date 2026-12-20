@@ -8,7 +8,7 @@
 //! because the obvious implementation is dominated by costs that are avoidable:
 //!
 //! - a `String` key allocates once per record; [`LoxoneUuidStr`] does not
-//! - SipHash re-mixes a UUID that is already uniformly distributed
+//! - SipHash costs twice what a seeded fast hash does on a 16-byte key
 //!
 //! Both are handled by [`UuidMap`] / [`UuidStrMap`] and their `collect_*`
 //! constructors.
@@ -18,59 +18,80 @@ use crate::uuid::{LoxoneUuid, LoxoneUuidStr};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::OnceLock;
 
-/// Multiply-rotate hasher (FxHash construction) for keys that are already
-/// well distributed.
+/// Fast hasher for UUID keys, seeded at random once per process.
 ///
-/// Loxone UUIDs are random, so the collision resistance SipHash pays for is
-/// wasted here; what matters on an event table is the per-key constant. Not
-/// suitable for hashing untrusted input where collision attacks matter.
-#[derive(Debug, Default, Clone, Copy)]
+/// The keys come off the wire, so a fixed hash function would let whoever
+/// controls the payload, a hostile Miniserver or anyone on a plain `ws://`
+/// path, choose UUIDs that all collide and turn every insert into a scan of
+/// the whole map. This is [foldhash] (its `quality` variant) under a seed drawn
+/// from the operating system at first use: as fast as the unkeyed
+/// multiply-rotate hash it replaces on 16-byte keys, and without a
+/// seed-independent way to collide.
+///
+/// Every `LoxHasher` in a process shares the seed, which is what
+/// [`BuildHasherDefault`] needs: equal keys must hash equally across calls.
+///
+/// [foldhash]: https://docs.rs/foldhash
+#[derive(Clone)]
 pub struct LoxHasher {
-    hash: u64,
+    inner: foldhash::quality::FoldHasher<'static>,
 }
 
-const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+impl std::fmt::Debug for LoxHasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Nothing about the seed belongs in a log.
+        f.debug_struct("LoxHasher").finish_non_exhaustive()
+    }
+}
 
-impl LoxHasher {
+/// The per-process half of the seed; foldhash supplies the shared half.
+fn process_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).expect("OS random source unavailable");
+        u64::from_ne_bytes(raw)
+    })
+}
+
+impl Default for LoxHasher {
     #[inline]
-    fn add(&mut self, word: u64) {
-        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(SEED);
+    fn default() -> Self {
+        Self {
+            inner: foldhash::quality::FoldHasher::with_seed(
+                process_seed(),
+                foldhash::SharedSeed::global_random(),
+            ),
+        }
     }
 }
 
 impl Hasher for LoxHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rest) = bytes.as_chunks::<8>();
-        for chunk in chunks {
-            self.add(u64::from_ne_bytes(*chunk));
-        }
-        if !rest.is_empty() {
-            let mut buf = [0u8; 8];
-            buf[..rest.len()].copy_from_slice(rest);
-            self.add(u64::from_ne_bytes(buf));
-        }
+        self.inner.write(bytes);
     }
 
     #[inline]
     fn write_u8(&mut self, n: u8) {
-        self.add(u64::from(n));
+        self.inner.write_u8(n);
     }
 
     #[inline]
     fn write_u64(&mut self, n: u64) {
-        self.add(n);
+        self.inner.write_u64(n);
     }
 
     #[inline]
     fn write_usize(&mut self, n: usize) {
-        self.add(n as u64);
+        self.inner.write_usize(n);
     }
 
     #[inline]
     fn finish(&self) -> u64 {
-        self.hash
+        self.inner.finish()
     }
 }
 
@@ -266,5 +287,65 @@ mod tests {
                 "byte {byte} did not affect the hash"
             );
         }
+    }
+
+    /// The UUIDs that collided under the old unkeyed hash: for any first half,
+    /// the second half could be solved so that every key hashed alike.
+    /// Inverting that construction is what an attacker would do; under the
+    /// seeded hash those keys must spread out like any others.
+    #[test]
+    fn keys_crafted_against_the_old_hash_do_not_collide() {
+        use std::collections::HashSet;
+        use std::hash::Hash;
+
+        const OLD_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        let inverse = {
+            // Newton iteration for the inverse of an odd number mod 2^64.
+            let mut x: u64 = OLD_SEED;
+            for _ in 0..6 {
+                x = x.wrapping_mul(2u64.wrapping_sub(OLD_SEED.wrapping_mul(x)));
+            }
+            x
+        };
+        let old_hash = |raw: [u8; 16]| {
+            let mut h: u64 = 0;
+            for chunk in raw.as_chunks::<8>().0 {
+                let word = u64::from_ne_bytes(*chunk);
+                h = (h.rotate_left(5) ^ word).wrapping_mul(OLD_SEED);
+            }
+            h
+        };
+        let target: u64 = 0x1234_5678_9abc_def0;
+        let crafted: Vec<[u8; 16]> = (0u64..1000)
+            .map(|first| {
+                let h1 = first.wrapping_mul(OLD_SEED);
+                let second = target.wrapping_mul(inverse) ^ h1.rotate_left(5);
+                let mut raw = [0u8; 16];
+                raw[..8].copy_from_slice(&first.to_ne_bytes());
+                raw[8..].copy_from_slice(&second.to_ne_bytes());
+                raw
+            })
+            .collect();
+        assert!(crafted.iter().all(|raw| old_hash(*raw) == target));
+
+        let hashes: HashSet<u64> = crafted
+            .iter()
+            .map(|raw| {
+                let mut h = LoxHasher::default();
+                LoxoneUuid::from_bytes(*raw).hash(&mut h);
+                h.finish()
+            })
+            .collect();
+        assert_eq!(hashes.len(), crafted.len());
+    }
+
+    #[test]
+    fn hashing_is_stable_within_a_process() {
+        use std::hash::BuildHasher;
+        let uuid = LoxoneUuid::from_bytes([7u8; 16]);
+        assert_eq!(
+            LoxBuildHasher::default().hash_one(uuid),
+            LoxBuildHasher::default().hash_one(uuid)
+        );
     }
 }
