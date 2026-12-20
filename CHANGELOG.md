@@ -24,6 +24,30 @@ file was introduced.
 
 ### Fixed
 
+- A rejected password no longer becomes a retry loop. Once a session had run,
+  `getjwt` refusing the password was retried every `connect_delay_secs`, each
+  attempt a failed login that brings the user closer to a lockout. It is now
+  `Error::CredentialsRejected` (401, or 403 for a locked user) and waits
+  `long_backoff_secs`; on the first connect it still fails `connect()`.
+- Web tokens were refreshed every 15 seconds. The refresh was due a day before
+  expiry, but a Web token lives 12 hours, so it was due at once and the 15 s
+  floor took over for the whole session. The lead is now a day or half the
+  remaining lifetime, whichever is shorter.
+- A close frame during the handshake lost its close code: 4003 (login block),
+  4007 (update) and 4008 (no event slots) were retried at the normal delay,
+  and 4006 (user disabled) did not stop the client. It is now
+  `Error::ClosedByMiniserver { code }` (4006 becomes `Error::UserDisabled`),
+  with the same backoff and token handling as a close on a running session.
+- A token close to expiry is no longer killed during the handshake before its
+  replacement is acquired: the Miniserver closes the WebSocket on a
+  `killtoken`, which ended the handshake. The old token is left to expire.
+- `client_info` is URL-encoded in `getjwt`, as the protocol document asks; a
+  space or slash in it broke the command.
+- Control values are URL-encoded where they could not travel literally
+  (space, `"`, `#`, `?`, control characters, non-ASCII), in `send_control`,
+  `try_send_control` and `send_visu_control`. `/`, `(`, `)`, `,` and `%` stay
+  as they are, so command arguments and values the caller already encoded
+  work unchanged.
 - `stop()` no longer stalls for three seconds on `killtoken`. A Gen2
   Miniserver answers a kill of the session's own token by closing the socket
   instead of replying; the client waited for the reply, then logged the kill
@@ -35,6 +59,16 @@ file was introduced.
 
 ### Added
 
+- `LoxClient::token_info` reports the token's expiry, its `tokenRights` and
+  the Miniserver's `unsecurePass` verdict, without the token. `LxToken` gains
+  `rights` and `unsecure_pass`; a weak password is logged as a warning.
+- A required password change (firmware 17.3: 401 with reason
+  `pwdChangeRequired`) is `Error::PasswordChangeRequired` and stops the client
+  instead of retrying; the token is kept, as it stays valid until then.
+  Multi-Factor Authentication (firmware 17.2: 460–467) is
+  `Error::MfaRequired { code }` and stops the client too. Neither flow is
+  completed by the client.
+- `auth::derive_client_uuid` and `ConnectConfig::effective_client_uuid`.
 - `LoxClient::structure_file` downloads `data/LoxAPP3.json` over the
   authenticated WebSocket, `LoxClient::structure_version` reads its version
   stamp, and `LoxClient::fetch_file` fetches any other file the same way.
@@ -61,6 +95,16 @@ file was introduced.
 
 ### Changed
 
+- `ConnectConfig::client_uuid` is now `Option<String>`, `None` by default, which
+  derives a stable UUID from the URL, the user name and `client_info`. Every
+  installation used to send the same hard-coded UUID, against the protocol
+  document's request for one per client. `DEFAULT_CLIENT_UUID` is gone, and
+  `DEFAULT_CLIENT_INFO` is now `"loxwebsocket"` instead of `"loxinflux"`. A
+  token saved by a `TokenStore` under the old UUID is not reused; the first
+  start after the upgrade acquires a new one.
+- `Error` is `#[non_exhaustive]` and gains `ClosedByMiniserver`,
+  `CredentialsRejected`, `PasswordChangeRequired` and `MfaRequired`.
+- The README follows the protocol document for Loxone Config 17.3.
 - MSRV raised from 1.99 to 1.100, the current stable release.
 - `crypto::rsa_key::import_public_key` returns `rsa::PublicKey` from `rsa`
   0.10, formerly `RsaPublicKey` from 0.9. Code that names the type needs `rsa`

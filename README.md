@@ -6,7 +6,7 @@
 
 > **Pre-1.0.** `0.x` releases may change the public API in a breaking way on a minor version bump, per [SemVer](https://semver.org/#spec-item-4). `ConnectConfig` in particular has grown fields in the past few releases; expect more before `1.0`. Pin an exact version if that is a problem for you.
 
-High-performance Rust WebSocket client for the [Loxone Miniserver](https://www.loxone.com/) (protocol V17.0).
+High-performance Rust WebSocket client for the [Loxone Miniserver](https://www.loxone.com/) (protocol document for Loxone Config 17.3).
 
 Targets Miniserver firmware v15 and newer; the legacy `gettoken` / `refreshtoken` paths are gone. Edition 2024, MSRV 1.100 (verified in CI against the committed `Cargo.lock`).
 
@@ -107,19 +107,24 @@ Why the transports differ: the Miniserver serves files on the WebSocket only for
 
 ## Tokens
 
-Tokens are held in memory and never exposed through a getter. By default they are also **transient** — each process start acquires a new one; see [Persisting the token](#persisting-the-token) to change that.
+Tokens are held in memory and never exposed through a getter; `LoxClient::token_info()` reports what the Miniserver said about the token instead — expiry, granted rights (`tokenRights`) and whether it considers the password weak (`unsecurePass`, also logged as a warning). By default they are also **transient** — each process start acquires a new one; see [Persisting the token](#persisting-the-token) to change that.
 
 | Event | Effect on the token |
 |---|---|
 | Transport disconnect, reconnect | Reused via `getkey` + `authwithtoken` |
 | Close code 4004 / 4005 / 4006 (user changed or disabled) | Discarded |
 | Any `authwithtoken` refusal except 423 / 500 / 503 / 901 | Discarded, new one acquired |
+| 401 with reason `pwdChangeRequired` (firmware 17.3) | **Kept** — it stays valid until the password is changed; the client stops with `Error::PasswordChangeRequired` |
 | `LL` 901 (connection limit reached) | **Kept**; the Miniserver is full, which says nothing about the token. Long backoff |
-| Less than 5 minutes of lifetime left | Replaced; the displaced token is killed server-side |
+| Less than 5 minutes of lifetime left | Replaced with a new one; the old one is left to expire, because a `killtoken` makes the Miniserver close the connection the handshake runs on |
 | `stop()` | `killtoken` (best effort, short timeout) before the close frame, unless `kill_token_on_stop` is off |
 | `drop()` without `stop()` | Same graceful shutdown, but nothing waits for it to finish |
 
-`ConnectConfig::token_permission` picks the lifespan class: `TokenPermission::Web` (ID 2, hours) or `TokenPermission::App` (ID 4, weeks, the default). `LoxClient::check_token()` asks the Miniserver whether the current token is still valid without revealing it.
+`ConnectConfig::token_permission` picks the lifespan class: `TokenPermission::Web` (ID 2; 12 hours on firmware 17) or `TokenPermission::App` (ID 4, weeks, the default). A running session refreshes its token a day before it expires, or halfway through its remaining life when that is shorter — a Web token after 6 hours. `LoxClient::check_token()` asks the Miniserver whether the current token is still valid without revealing it.
+
+### Client identity
+
+The Miniserver lists a user's tokens by client UUID and description. `ConnectConfig::client_uuid` defaults to `None`, which derives a stable UUID from the URL, the user name and `client_info` (`ConnectConfig::effective_client_uuid()` shows it); set it to use one of your own. Give every application its own `client_info` (default `"loxwebsocket"`): it names the client in the Miniserver's token list, goes out URL-encoded, and keeps the derived UUIDs of two applications sharing a user apart.
 
 ### Persisting the token
 
@@ -152,7 +157,7 @@ Two things worth knowing:
 | `max_missed_keepalives` | 3 | Unanswered keepalives tolerated before the session is discarded |
 | `max_pending_commands` | 32 | Ceiling on pipelined commands; further `send_command` calls fail fast |
 | `command_channel_depth` | 32 | Depth of the queue between the façade and the writer task. The writer encrypts each command individually, so one inbound message that fans out into dozens of controls can fill it on a perfectly healthy connection |
-| `long_backoff_secs` | 300 | Delay after close code 4003, 4007 or 4008, and after `Error::NoEventSlots` or `Error::TooManyConnections` |
+| `long_backoff_secs` | 300 | Delay after close code 4003, 4007 or 4008 (also during the handshake), after `Error::NoEventSlots` or `Error::TooManyConnections`, and after `Error::CredentialsRejected` once a session has run |
 | `keepalive_secs` | 60 | Plaintext `keepalive` period |
 | `connect_delay_secs` | 15 | Delay between ordinary reconnect attempts |
 | `command_timeout_secs` | 30 | Encrypted request/response deadline |
@@ -167,11 +172,15 @@ Only a running session's writer task drains the command channel, so between two 
 | `send_control(uuid, value).await` | waits for room | the value matters more than the latency |
 | `try_send_control(uuid, value)` | `Err(Error::Backpressure)`, immediately | the caller has a QoS-0 contract and would rather drop or coalesce the value than wait |
 
+Values go out as `jdev/sps/io/{uuid}/{value}`. Characters that would change the command's shape are URL-encoded — space, `"`, `#`, `?`, control characters and anything outside ASCII — while `/`, `(`, `)`, `,` and `%` stay literal, so `manualPosition/50`, `hsv(10,20,30)` and values the caller already encoded keep working.
+
 `try_send_control` is synchronous and never yields, so a burst can be offered to it in a loop and the refusals counted. Both refusal reasons show up in `LoxMetrics` as `controls_rejected_offline` and `controls_rejected_backpressure`; a steady stream of the latter on a live connection means `command_channel_depth` is too small for the fan-out.
 
 Unless both `receive_updates` and `local_only` are off, each connect attempt is preflighted against `jdev/cfg/apiKey` and `jdev/cfg/api` (both are needed: `hasEventSlots` only appears on the latter, and some firmwares return `LL.value` as a single-quoted string). `hasEventSlots == false` becomes `Error::NoEventSlots` and earns the long backoff, `local == false` under `local_only` becomes `Error::NotLocal` and stops the client outright. An HTTP probe that simply fails is not treated as a verdict — the WebSocket attempt still runs.
 
-Two conditions end the client rather than starting a retry loop, because only an administrator can lift them: `Error::NotLocal`, and `Error::UserDisabled` from either `LL` 423 or close code 4006. Both report `ClientEvent::Closed`; anything else reconnects. `Error::is_terminal()` and `Error::needs_long_backoff()` expose that classification.
+Some conditions end the client rather than starting a retry loop, because only a person can lift them: `Error::NotLocal`; `Error::UserDisabled` from either `LL` 423 or close code 4006; `Error::PasswordChangeRequired` (401 with reason `pwdChangeRequired`); and `Error::MfaRequired` (460–467: the user has Multi-Factor Authentication on, and this client cannot enter login codes). They report `ClientEvent::Closed`; anything else reconnects.
+
+A rejected user name or password (`getjwt` answering 401, or 403 for a locked user) is `Error::CredentialsRejected`. On the first connect it fails `connect()`; after a session has run it is retried at `long_backoff_secs` only, since a login retried every few seconds is how a user gets locked out. A close frame during the handshake surfaces as `Error::ClosedByMiniserver` with its code, and gets the same treatment as on a running session. `Error::is_terminal()` and `Error::needs_long_backoff()` expose that classification.
 
 Dropping a `LoxClient` without calling `stop()` requests the same shutdown — the supervisor releases the token and closes the socket — but `Drop` cannot await it. Prefer `stop()` where the `killtoken` matters.
 
@@ -320,7 +329,8 @@ Not part of this repository (local-only, gitignored): `benches/` (criterion suit
 
 ## Known gaps
 
-- **CloudDNS / Remote Connect is not implemented.** Resolving a Miniserver through `connect.loxonecloud.com` (`GET /getip?snr=…`) and the remote-connect relay — the headline feature of protocol version 17.0 — is missing. Only direct addresses work: a local IP or hostname, or a port-forwarded public one.
+- **CloudDNS / Remote Connect is not implemented.** Finding a Miniserver by serial number through `connect.loxonecloud.com` (`GET /getip?snr=…`, which replaces the deprecated `dns.loxonecloud.com`) and connecting through the Remote Connect relay are missing. Only direct addresses work: a local IP or hostname, or a port-forwarded public one.
+- **No Multi-Factor Authentication login and no required password change.** Both are detected and stop the client with a clear error (`MfaRequired`, `PasswordChangeRequired`), but entering a login code (`getjwt …?otp=`) or setting the new password (`jdev/sys/changepwdrequired`) is left to the Loxone app.
 - No chain validation against the Loxone Root Certificate, and no hostname verification in the pin modes (see [TLS](#tls)).
 
 ## License
