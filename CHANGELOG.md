@@ -21,6 +21,11 @@ file was introduced.
 - Fragmented WebSocket messages are capped at 64 MiB in total. The collector
   checked its limit per frame only, so a peer could append continuation frames
   until the process ran out of memory and aborted, before any authentication.
+- `LoxHasher`, behind `UuidMap`, `UuidStrMap` and the `collect_*` helpers, is
+  now foldhash under a per-process random seed. The unkeyed multiply-rotate
+  hash could be inverted, so a payload could carry UUIDs that all collided and
+  turn every insert into a scan of the map. Measured on UUID keys it is as fast
+  as before. `LoxHasher` is no longer `Copy`.
 
 ## [0.4.1] - 2026-12-20
 
