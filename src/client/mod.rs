@@ -8,7 +8,7 @@ mod io;
 mod keepalive;
 mod pending;
 mod reader;
-mod reconnect;
+pub(crate) mod reconnect;
 mod refresh;
 mod state;
 pub mod tls;
@@ -32,8 +32,8 @@ use crate::auth::flow::CMD_GET_KEY;
 use crate::auth::store::token_binding;
 use crate::auth::token::Redacted;
 use crate::auth::{
-    DEFAULT_CLIENT_INFO, DEFAULT_CLIENT_UUID, TokenPermission, TokenStore, build_token_hash,
-    cmd_check_token, payload_ll_status,
+    DEFAULT_CLIENT_INFO, TokenPermission, TokenStore, build_token_hash, cmd_check_token,
+    payload_ll_status,
 };
 use crate::error::{Error, Result};
 use crate::metrics::{ConnState, LoxMetrics};
@@ -88,7 +88,13 @@ pub struct ConnectConfig {
     pub local_only: bool,
     /// `0` = unlimited reconnect attempts.
     pub max_reconnect_attempts: u32,
-    pub client_uuid: String,
+    /// Identifies this client to the Miniserver, which lists a user's tokens by
+    /// it. `None` — the default — derives one from `loxone_url`, `username`
+    /// and `client_info` (see [`Self::effective_client_uuid`]); set it to keep
+    /// a UUID of your own, in the format `098802e1-02b4-603c-ffffeee000d80cfd`.
+    pub client_uuid: Option<String>,
+    /// Describes this client in the Miniserver's token list. Give every
+    /// application its own; it also feeds the derived UUID.
     pub client_info: String,
     /// Lifespan class of the acquired token; [`TokenPermission::App`] by default.
     pub token_permission: TokenPermission,
@@ -171,7 +177,7 @@ impl ConnectConfig {
             receive_updates: true,
             local_only: false,
             max_reconnect_attempts: 0,
-            client_uuid: DEFAULT_CLIENT_UUID.to_string(),
+            client_uuid: None,
             client_info: DEFAULT_CLIENT_INFO.to_string(),
             token_permission: TokenPermission::default(),
             keepalive_secs: KEEP_ALIVE_PERIOD_SECS,
@@ -184,6 +190,18 @@ impl ConnectConfig {
             command_channel_depth: COMMAND_CHANNEL_DEPTH,
             token_store: None,
             kill_token_on_stop: true,
+        }
+    }
+
+    /// The UUID sent with `getjwt`: [`client_uuid`](Self::client_uuid) if set,
+    /// otherwise one derived from `loxone_url`, `username` and `client_info`,
+    /// stable across restarts.
+    pub fn effective_client_uuid(&self) -> String {
+        match &self.client_uuid {
+            Some(uuid) => uuid.clone(),
+            None => {
+                crate::auth::derive_client_uuid(&self.loxone_url, &self.username, &self.client_info)
+            }
         }
     }
 
@@ -233,7 +251,8 @@ impl<H: LoxHandler> LoxClient<H> {
     pub async fn connect(cfg: ConnectConfig, handler: H) -> Result<Self> {
         let shared = match &cfg.token_store {
             Some(store) => {
-                let binding = token_binding(&cfg.loxone_url, &cfg.username, &cfg.client_uuid);
+                let binding =
+                    token_binding(&cfg.loxone_url, &cfg.username, &cfg.effective_client_uuid());
                 let shared = SharedState::with_token_store(Arc::clone(store), binding);
                 // Before the handshake, so it can authenticate with whatever an
                 // earlier run left behind instead of acquiring a new token.
@@ -577,6 +596,14 @@ impl<H: LoxHandler> LoxClient<H> {
         self.shared
             .metrics
             .snapshot(self.shared.state(), self.shared.token_valid_until())
+    }
+
+    /// What the Miniserver said about the session's token: expiry, granted
+    /// rights and whether it considers the password weak. `None` before the
+    /// first authentication and after the token has been discarded. The token
+    /// itself is never exposed.
+    pub fn token_info(&self) -> Option<crate::auth::TokenInfo> {
+        self.shared.token_info()
     }
 
     /// Current connection state.

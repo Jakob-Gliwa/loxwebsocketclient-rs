@@ -6,7 +6,11 @@ use thiserror::Error;
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Errors produced by `loxwebsocket`.
+///
+/// Non-exhaustive: new Miniserver refusals get variants of their own when the
+/// supervisor has to react to them differently.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("HTTP error: {0}")]
     Http(String),
@@ -50,6 +54,32 @@ pub enum Error {
 
     #[error("connection closed: {0}")]
     Closed(String),
+
+    /// The Miniserver closed the WebSocket before the session was up, with
+    /// the close code it gave. 4003 (login block), 4007 (update) and 4008 (no
+    /// event slots) earn the long backoff, as they do on a running session.
+    #[error("the Miniserver closed the connection during the handshake: {} ({code:?})", crate::client::describe_close_code(*code))]
+    ClosedByMiniserver { code: Option<u16> },
+
+    /// The Miniserver refused the user name or password (`getjwt` answered 401,
+    /// or 403 for a user locked after failed logins). After a session has run,
+    /// the client keeps retrying, but only at the long backoff: retrying every
+    /// few seconds is what gets a user locked out.
+    #[error("the Miniserver rejected the user name or password (LL status {code})")]
+    CredentialsRejected { code: u16 },
+
+    /// The password is right, but user management requires it to be changed
+    /// before it may be used again (401 with reason `pwdChangeRequired`, since
+    /// firmware 17.3). Only a person can do that, so the client stops.
+    #[error("the Miniserver requires a password change for this user before it logs in")]
+    PasswordChangeRequired,
+
+    /// The user has Multi-Factor Authentication switched on (since firmware
+    /// 17.2): a token needs a login code from email (460–466), or a
+    /// password-only login was refused (467). This client cannot enter codes,
+    /// so it stops; run it with a user without Multi-Factor Authentication.
+    #[error("the Miniserver requires a login code for this user (LL status {code}{})", mfa_hint(*code))]
+    MfaRequired { code: u16 },
 
     #[error("reconnect failed after {attempts} attempts")]
     ReconnectExhausted { attempts: u32 },
@@ -150,16 +180,30 @@ impl Error {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            Self::NotLocal | Self::UserDisabled | Self::HandlerPanic
-        )
+            Self::NotLocal
+                | Self::UserDisabled
+                | Self::HandlerPanic
+                | Self::PasswordChangeRequired
+                | Self::MfaRequired { .. }
+        ) || matches!(self, Self::ClosedByMiniserver { code: Some(4006) })
     }
 
     /// Whether this condition needs minutes rather than seconds to clear.
     ///
-    /// Both variants say the Miniserver is at a capacity limit; retrying at the
-    /// normal connect delay only adds to the load that caused them.
+    /// The capacity limits say the Miniserver is full; retrying at the normal
+    /// connect delay only adds to the load that caused them. A rejected
+    /// password retried every few seconds locks the user out.
     pub fn needs_long_backoff(&self) -> bool {
-        matches!(self, Self::NoEventSlots | Self::TooManyConnections)
+        match self {
+            Self::NoEventSlots | Self::TooManyConnections | Self::CredentialsRejected { .. } => {
+                true
+            }
+            Self::ClosedByMiniserver { code } => {
+                crate::client::reconnect::backoff_for_close(*code)
+                    == crate::client::reconnect::Backoff::Long
+            }
+            _ => false,
+        }
     }
 
     /// Prefix the message with the handshake step that produced it.
@@ -168,16 +212,66 @@ impl Error {
     /// them into [`Error::Auth`] would cost the classification that decides
     /// between a retry, a long backoff and giving up.
     pub(crate) fn in_step(self, step: &str) -> Self {
-        if self.is_terminal() || self.needs_long_backoff() {
+        if self.is_terminal()
+            || self.needs_long_backoff()
+            || matches!(self, Self::ClosedByMiniserver { .. })
+        {
             return self;
         }
         Self::Auth(format!("{step}: {self}"))
     }
 }
 
+fn mfa_hint(code: u16) -> &'static str {
+    match code {
+        460 => " — a login code was sent by email",
+        461 => " — the login code email could not be sent",
+        462 => " — the user has no email address for the login code",
+        463 => " — wrong login code",
+        464 => " — the login code expired",
+        465 => " — the login code was replaced by a newer one",
+        466 => " — code entry is locked after too many wrong codes",
+        467 => " — password-only logins are refused, a token is needed",
+        _ => "",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_refusals_get_the_reaction_they_need() {
+        let rejected = Error::CredentialsRejected { code: 401 };
+        assert!(rejected.needs_long_backoff() && !rejected.is_terminal());
+        assert!(Error::PasswordChangeRequired.is_terminal());
+        assert!(Error::MfaRequired { code: 460 }.is_terminal());
+        assert!(
+            Error::MfaRequired { code: 460 }
+                .to_string()
+                .contains("email")
+        );
+        // The step prefix must not swallow the variant.
+        assert!(matches!(
+            rejected.in_step("getjwt"),
+            Error::CredentialsRejected { code: 401 }
+        ));
+    }
+
+    #[test]
+    fn handshake_close_codes_drive_the_backoff() {
+        let closed = |code| Error::ClosedByMiniserver { code: Some(code) };
+        for code in [4003, 4007, 4008] {
+            assert!(closed(code).needs_long_backoff(), "{code}");
+        }
+        assert!(closed(4006).is_terminal());
+        assert!(!closed(1000).needs_long_backoff() && !closed(1000).is_terminal());
+        assert!(matches!(
+            closed(4004).in_step("authwithtoken"),
+            Error::ClosedByMiniserver { code: Some(4004) }
+        ));
+        assert!(closed(4003).to_string().contains("too many failed login"));
+    }
 
     /// Both describe the state of one caller's attempt, not of the connection.
     /// Classifying either as terminal would let a control refused during a

@@ -434,6 +434,9 @@ pub struct FakeState {
     token_refusal: AtomicU16,
     /// LL code `authwithtoken` alone refuses with, or 0 to accept.
     authwithtoken_refusal: AtomicU16,
+    /// LL code and reason `getjwt` refuses a login with. A reason also
+    /// refuses `authwithtoken`, as `pwdChangeRequired` does on real firmware.
+    login_refusal: Mutex<Option<(u16, Option<String>)>>,
     /// LL code `refreshjwt` refuses with, or 0 to accept.
     refreshjwt_refusal: AtomicU16,
     /// LL code `checktoken` alone refuses with, or 0 to accept.
@@ -464,6 +467,7 @@ impl FakeState {
             killed_tokens: Mutex::new(Vec::new()),
             token_refusal: reject,
             authwithtoken_refusal: AtomicU16::new(0),
+            login_refusal: Mutex::new(None),
             refreshjwt_refusal: AtomicU16::new(0),
             checktoken_refusal: AtomicU16::new(0),
             answer_keepalive: keepalive,
@@ -607,6 +611,17 @@ impl FakeState {
             0 => None,
             code => Some(code.to_string()),
         }
+    }
+
+    /// Refuse logins: `getjwt` answers `code`, and with a `reason` token
+    /// logins are refused with 401 and that reason too. `None` accepts again.
+    pub fn set_login_refusal(&self, refusal: Option<(u16, Option<&str>)>) {
+        *self.login_refusal.lock().unwrap() =
+            refusal.map(|(code, reason)| (code, reason.map(str::to_string)));
+    }
+
+    pub(crate) fn login_refusal(&self) -> Option<(u16, Option<String>)> {
+        self.login_refusal.lock().unwrap().clone()
     }
 
     pub(crate) fn authwithtoken_refusal(&self) -> Option<String> {

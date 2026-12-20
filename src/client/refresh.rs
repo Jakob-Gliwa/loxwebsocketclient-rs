@@ -74,13 +74,18 @@ pub(crate) async fn run_refresher(
 }
 
 /// Time until the token should be refreshed.
+///
+/// The lead is a day, or half the remaining lifetime when that is shorter.
+/// A fixed day alone would make a Web token — which lives for hours — due the
+/// moment it was issued, and the 15 s floor would then refresh it four times a
+/// minute for as long as the session runs.
 pub(crate) fn next_refresh_delay(shared: &SharedState) -> Duration {
     let secs = match shared.token_valid_until() {
         None => TOKEN_REFRESH_DEFAULT_SECONDS,
         Some(_) => {
-            let token = shared.token();
-            (token.seconds_to_expire() - TOKEN_REFRESH_SECONDS_BEFORE_EXPIRY)
-                .max(TOKEN_REFRESH_MIN_DELAY_SECS)
+            let remaining = shared.token().seconds_to_expire();
+            let lead = (remaining / 2).min(TOKEN_REFRESH_SECONDS_BEFORE_EXPIRY);
+            (remaining - lead).max(TOKEN_REFRESH_MIN_DELAY_SECS)
         }
     };
     Duration::from_secs(secs.max(0) as u64)
@@ -145,6 +150,25 @@ mod tests {
         let delay = next_refresh_delay(&shared).as_secs() as i64;
         let remaining = shared.token().seconds_to_expire();
         assert_eq!(delay, remaining - TOKEN_REFRESH_SECONDS_BEFORE_EXPIRY);
+    }
+
+    /// A Web token lives for hours, inside the one-day lead: it must be
+    /// refreshed halfway, not immediately and then every 15 s.
+    #[test]
+    fn short_lived_tokens_refresh_halfway() {
+        let shared = SharedState::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let four_hours = 4 * 3600;
+        let valid_until = now - crate::auth::LOXONE_EPOCH + four_hours;
+        shared.set_token(LxToken::new("tok", valid_until, HashAlg::Sha256));
+        let delay = next_refresh_delay(&shared).as_secs() as i64;
+        assert!(
+            (four_hours / 2 - 2..=four_hours / 2 + 2).contains(&delay),
+            "{delay}"
+        );
     }
 
     #[test]

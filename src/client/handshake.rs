@@ -6,16 +6,17 @@
 //! send-then-read rather than a correlated queue.
 
 use crate::auth::{
-    CMD_ENABLE_UPDATES, CMD_GET_KEY, CMD_KEY_EXCHANGE, LxToken, apply_valid_until,
-    build_acquire_token_cmd, build_token_hash, cmd_auth_with_token, cmd_getkey2, cmd_kill_token,
+    CMD_ENABLE_UPDATES, CMD_GET_KEY, CMD_KEY_EXCHANGE, LxToken, REASON_PWD_CHANGE_REQUIRED,
+    apply_valid_until, build_acquire_token_cmd, build_token_hash, cmd_auth_with_token, cmd_getkey2,
     ll_status_error, ll_status_invalidates_token, parse_json, parse_token_response,
-    payload_ll_status, require_ll_ok,
+    payload_ll_reason, payload_ll_status, require_ll_ok, token_request_refusal,
 };
 use crate::client::ConnectConfig;
 use crate::client::connect::{AbortableRead, WsWriteHalf};
 use crate::client::handler::{HandlerGuard, LoxHandler};
 use crate::client::pending::cmd_label;
-use crate::client::reader::dispatch_event;
+use crate::client::reader::{dispatch_event, parse_close_code};
+use crate::client::reconnect::terminal_close;
 use crate::client::state::SharedState;
 use crate::crypto::{SaltState, SessionKeys};
 use crate::error::{Error, Result};
@@ -81,8 +82,12 @@ impl<H: LoxHandler> Handshake<'_, H> {
         let existing = shared.token();
         if !existing.is_empty() {
             if existing.seconds_to_expire() < TOKEN_MIN_REMAINING_SECS {
+                // Not killed first: the Miniserver closes the WebSocket on a
+                // killtoken, which would end this handshake before the new
+                // token is acquired, and a token this close to its end is gone
+                // within minutes anyway.
                 debug!("token too close to expiry, replacing it");
-                let token = self.acquire_token(Some(&existing)).await?;
+                let token = self.acquire_token().await?;
                 shared.set_token(token);
                 return Ok(());
             }
@@ -96,7 +101,7 @@ impl<H: LoxHandler> Handshake<'_, H> {
                 None => shared.clear_token(),
             }
         }
-        let token = self.acquire_token(None).await?;
+        let token = self.acquire_token().await?;
         shared.set_token(token);
         Ok(())
     }
@@ -150,14 +155,8 @@ impl<H: LoxHandler> Handshake<'_, H> {
         }
     }
 
-    /// Acquire a fresh token, killing `displaced` first when there is one.
-    async fn acquire_token(&mut self, displaced: Option<&LxToken>) -> Result<LxToken> {
-        if let Some(old) = displaced
-            && let Err(e) = self.kill_token(old).await
-        {
-            debug!("could not kill the displaced token: {e}");
-        }
-
+    /// Acquire a fresh token with user name and password.
+    async fn acquire_token(&mut self) -> Result<LxToken> {
         let getkey2 = self
             .request(&cmd_getkey2(&self.cfg.username))
             .await
@@ -167,7 +166,7 @@ impl<H: LoxHandler> Handshake<'_, H> {
             &self.cfg.username,
             &self.cfg.password,
             self.cfg.token_permission,
-            &self.cfg.client_uuid,
+            &self.cfg.effective_client_uuid(),
             &self.cfg.client_info,
         )
         .map_err(|e| e.in_step("getkey2"))?;
@@ -181,19 +180,14 @@ impl<H: LoxHandler> Handshake<'_, H> {
             .request(&cmd)
             .await
             .map_err(|e| e.in_step(cmd_label(&cmd)))?;
+        if let Some(refusal) = token_request_refusal(&resp) {
+            return Err(refusal);
+        }
         let token = parse_token_response(&resp, alg)?;
         if token.token.is_empty() {
             return Err(Error::auth("acquire_token: empty token"));
         }
         Ok(token)
-    }
-
-    async fn kill_token(&mut self, token: &LxToken) -> Result<()> {
-        let key_resp = self.request(CMD_GET_KEY).await?;
-        let hash = build_token_hash(&key_resp, token)?;
-        self.request(&cmd_kill_token(&hash, &self.cfg.username))
-            .await?;
-        Ok(())
     }
 
     /// Encrypted request/response with the configured command timeout.
@@ -288,7 +282,8 @@ impl<H: LoxHandler> Handshake<'_, H> {
             .map_err(|_| Error::Timeout("handshake response".into()))?
             .map_err(|e| Error::ws(e.to_string()))?;
         if frame.opcode == OpCode::Close {
-            return Err(Error::Closed("closed during handshake".into()));
+            let code = parse_close_code(&frame.payload);
+            return Err(terminal_close(code).unwrap_or(Error::ClosedByMiniserver { code }));
         }
         Ok(Bytes::copy_from_slice(&frame.payload))
     }
@@ -305,6 +300,14 @@ enum LlOutcome {
 fn classify(payload: &[u8]) -> LlOutcome {
     match payload_ll_status(payload) {
         Some(code) if code == "200" => LlOutcome::Ok,
+        // The token stays valid while a password change is pending; every
+        // login with it is refused until then, and so would a new one be.
+        Some(code)
+            if code == "401"
+                && payload_ll_reason(payload).as_deref() == Some(REASON_PWD_CHANGE_REQUIRED) =>
+        {
+            LlOutcome::Failed(Error::PasswordChangeRequired)
+        }
         Some(code) if ll_status_invalidates_token(&code) => LlOutcome::TokenRejected(code),
         Some(code) => LlOutcome::Failed(ll_status_error(&code)),
         None => LlOutcome::Failed(Error::protocol("response is not an LL envelope")),
@@ -325,6 +328,20 @@ fn refused(step: &str, code: &str) -> Option<LxToken> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_password_change_keeps_the_token_and_stops() {
+        assert!(matches!(
+            classify(br#"{"LL":{"code":"401","reason":"pwdChangeRequired"}}"#),
+            LlOutcome::Failed(Error::PasswordChangeRequired)
+        ));
+        // 478: invalidated by a password, rights or MFA change — a fresh login
+        // is the way out.
+        assert!(matches!(
+            classify(br#"{"LL":{"code":"478"}}"#),
+            LlOutcome::TokenRejected(_)
+        ));
+    }
 
     #[test]
     fn status_classification_drives_the_token_policy() {

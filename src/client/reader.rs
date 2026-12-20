@@ -352,7 +352,12 @@ impl Reader {
         for item in items {
             match hash_visu_password(&key_salt, &item.visu_pw) {
                 Ok(hash) => {
-                    let cmd = format!("jdev/sps/ios/{}/{}/{}", hash, item.uuid, item.value);
+                    let cmd = format!(
+                        "jdev/sps/ios/{}/{}/{}",
+                        hash,
+                        item.uuid,
+                        crate::client::writer::encode_control_value(&item.value)
+                    );
                     if self
                         .out_tx
                         .send(WriterMsg::Command { cmd, resp: None })
@@ -400,7 +405,7 @@ pub(crate) fn dispatch_event<H: LoxHandler>(msg_type: u8, payload: &[u8], handle
     true
 }
 
-fn parse_close_code(payload: &[u8]) -> Option<u16> {
+pub(crate) fn parse_close_code(payload: &[u8]) -> Option<u16> {
     if payload.len() >= 2 {
         Some(u16::from_be_bytes([payload[0], payload[1]]))
     } else {

@@ -5,9 +5,8 @@ use crate::crypto::{HashAlg, KeySalt, hash_credentials, hash_token};
 use crate::error::{Error, Result};
 use sonic_rs::{JsonValueTrait, Value};
 
-/// Default client identity matching Python `loxinflux` constants.
-pub const DEFAULT_CLIENT_UUID: &str = "edfc5f9a-df3f-4cad-9dddcdc42c732be2";
-pub const DEFAULT_CLIENT_INFO: &str = "loxinflux";
+/// Client description sent with `getjwt` unless the configuration names one.
+pub const DEFAULT_CLIENT_INFO: &str = "loxwebsocket";
 
 pub const CMD_GET_KEY_AND_SALT: &str = "jdev/sys/getkey2/";
 pub const CMD_REQUEST_TOKEN_JWT: &str = "jdev/sys/getjwt/";
@@ -46,6 +45,11 @@ impl std::fmt::Display for TokenPermission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.id())
     }
+}
+
+/// The `reason` the Miniserver gives alongside a refusal, e.g. `pwdChangeRequired`.
+pub fn ll_reason(ll: &Value) -> Option<&str> {
+    ll.get("reason").and_then(|v| v.as_str())
 }
 
 /// Read LL status code accepting both `Code` and `code` casings.
@@ -131,12 +135,66 @@ pub fn payload_ll_status(payload: &[u8]) -> Option<String> {
     ll_status_code(ll).map(str::to_string)
 }
 
+/// `reason` of a raw LL payload, if it carries one.
+pub fn payload_ll_reason(payload: &[u8]) -> Option<String> {
+    let root = parse_json(payload).ok()?;
+    ll_reason(root.get("LL")?).map(str::to_string)
+}
+
+/// The reason the Miniserver gives when the password is right but has to be
+/// changed before it may be used to log in (since firmware 17.3).
+pub const REASON_PWD_CHANGE_REQUIRED: &str = "pwdChangeRequired";
+
+/// The error a refused `getjwt` (a login with user name and password) maps to.
+///
+/// `None` for 200 and for codes that are not about the login itself; those
+/// keep going through [`require_ll_ok`]. The distinction matters to the
+/// supervisor: a rejected password retried every few seconds is how a user
+/// gets locked out, a required password change or a login code cannot be
+/// retried out of at all.
+pub fn token_request_refusal(payload: &[u8]) -> Option<Error> {
+    let root = parse_json(payload).ok()?;
+    let ll = root.get("LL")?;
+    let code: u16 = ll_status_code(ll)?.parse().ok()?;
+    match code {
+        401 if ll_reason(ll) == Some(REASON_PWD_CHANGE_REQUIRED) => {
+            Some(Error::PasswordChangeRequired)
+        }
+        401 | 403 => Some(Error::CredentialsRejected { code }),
+        460..=467 => Some(Error::MfaRequired { code }),
+        _ => None,
+    }
+}
+
+/// A client UUID of this installation, derived from where it connects, as whom
+/// and under which description.
+///
+/// The protocol document asks for a UUID per client, "derived from your
+/// device's identity information or generated automatically and stored".
+/// Deriving it needs no storage and still keeps two applications apart that
+/// share a Miniserver user, as long as their `client_info` differs. The format
+/// is the document's: `8-4-4-16` lowercase hex.
+pub fn derive_client_uuid(loxone_url: &str, username: &str, client_info: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"loxwebsocket client uuid");
+    for part in [loxone_url, username, client_info] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let h = hex::encode(&hasher.finalize()[..16]);
+    format!("{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..32])
+}
+
 /// Build `getkey2/{user}` command.
 pub fn cmd_getkey2(username: &str) -> String {
     format!("{CMD_GET_KEY_AND_SALT}{username}")
 }
 
 /// Build the `getjwt` command after hashing credentials.
+///
+/// `client_info` is URL-encoded as the protocol document asks: a space or a
+/// slash in it would otherwise change the shape of the command.
 pub fn cmd_request_token(
     cred_hash: &str,
     username: &str,
@@ -144,8 +202,10 @@ pub fn cmd_request_token(
     client_uuid: &str,
     client_info: &str,
 ) -> String {
+    let info =
+        percent_encoding::utf8_percent_encode(client_info, percent_encoding::NON_ALPHANUMERIC);
     format!(
-        "{CMD_REQUEST_TOKEN_JWT}{cred_hash}/{username}/{}/{client_uuid}/{client_info}",
+        "{CMD_REQUEST_TOKEN_JWT}{cred_hash}/{username}/{}/{client_uuid}/{info}",
         permission.id()
     )
 }
@@ -198,7 +258,9 @@ pub fn parse_token_response(payload: &[u8], hash_alg: HashAlg) -> Result<LxToken
         .unwrap_or("")
         .to_string();
 
-    Ok(LxToken::new(token, valid_until, hash_alg))
+    let mut token = LxToken::new(token, valid_until, hash_alg);
+    read_token_meta(value, &mut token);
+    Ok(token)
 }
 
 /// Apply refresh/auth response onto an existing token (token field optional).
@@ -209,12 +271,30 @@ pub fn apply_valid_until(token: &mut LxToken, payload: &[u8]) -> Result<()> {
         .get("value")
         .ok_or_else(|| Error::protocol("missing LL.value"))?;
     token.valid_until = read_valid_until(value)?;
+    read_token_meta(value, token);
     if let Some(new_tok) = value.get("token").and_then(|v| v.as_str())
         && !new_tok.is_empty()
     {
         token.token = new_tok.to_string();
     }
     Ok(())
+}
+
+/// `tokenRights` and `unsecurePass`, which getjwt, authwithtoken and
+/// refreshjwt all answer with. A field the answer leaves out keeps its value.
+fn read_token_meta(value: &Value, token: &mut LxToken) {
+    if let Some(rights) = value.get("tokenRights").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    }) {
+        token.rights = u32::try_from(rights).ok();
+    }
+    if let Some(unsecure) = value.get("unsecurePass").and_then(|v| {
+        v.as_bool()
+            .or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("true")))
+    }) {
+        token.unsecure_pass = Some(unsecure);
+    }
 }
 
 fn read_valid_until(value: &Value) -> Result<i64> {
@@ -279,7 +359,7 @@ mod tests {
             "abc",
             "u",
             TokenPermission::App,
-            DEFAULT_CLIENT_UUID,
+            "098802e1-02b4-603c-ffffeee000d80cfd",
             DEFAULT_CLIENT_INFO,
         );
         assert!(cmd.starts_with("jdev/sys/getjwt/"));
@@ -304,6 +384,70 @@ mod tests {
         assert_eq!(t.token, "eyJ");
         assert_eq!(t.valid_until, 500_000_000);
         assert_eq!(t.hash_alg, HashAlg::Sha256);
+        assert_eq!(t.rights, None);
+        assert_eq!(t.unsecure_pass, None);
+    }
+
+    #[test]
+    fn token_metadata_is_read_and_updated() {
+        let body = br#"{"LL":{"code":"200","value":{"token":"eyJ","validUntil":5,"tokenRights":1666,"unsecurePass":true,"key":"41"}}}"#;
+        let mut t = parse_token_response(body, HashAlg::Sha256).unwrap();
+        assert_eq!(t.rights, Some(1666));
+        assert_eq!(t.unsecure_pass, Some(true));
+
+        // refreshjwt after a password change: the flag flips, rights stay.
+        let refresh = br#"{"LL":{"code":"200","value":{"validUntil":9,"unsecurePass":false}}}"#;
+        apply_valid_until(&mut t, refresh).unwrap();
+        assert_eq!(t.valid_until, 9);
+        assert_eq!(t.rights, Some(1666));
+        assert_eq!(t.unsecure_pass, Some(false));
+    }
+
+    #[test]
+    fn derived_client_uuids_are_stable_and_distinct() {
+        let a = derive_client_uuid("http://ms", "user", "loxinflux");
+        assert_eq!(a, derive_client_uuid("http://ms", "user", "loxinflux"));
+        assert_ne!(a, derive_client_uuid("http://ms", "user", "loxmqttrelay"));
+        assert_ne!(a, derive_client_uuid("http://ms", "other", "loxinflux"));
+        let parts: Vec<usize> = a.split('-').map(str::len).collect();
+        assert_eq!(parts, [8, 4, 4, 16], "{a}");
+        assert!(
+            a.chars()
+                .all(|c| c == '-' || c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn client_info_is_url_encoded() {
+        let cmd = cmd_request_token("h", "u", TokenPermission::App, "uuid", "Thomas iPhone/X");
+        assert_eq!(cmd, "jdev/sys/getjwt/h/u/4/uuid/Thomas%20iPhone%2FX");
+    }
+
+    #[test]
+    fn login_refusals_are_classified() {
+        let ll = |code: &str, extra: &str| {
+            format!(r#"{{"LL":{{"control":"jdev/sys/getjwt/x","code":"{code}"{extra}}}}}"#)
+        };
+        assert!(token_request_refusal(ll("200", "").as_bytes()).is_none());
+        assert!(matches!(
+            token_request_refusal(ll("401", "").as_bytes()),
+            Some(Error::CredentialsRejected { code: 401 })
+        ));
+        assert!(matches!(
+            token_request_refusal(ll("401", r#","reason":"pwdChangeRequired""#).as_bytes()),
+            Some(Error::PasswordChangeRequired)
+        ));
+        for code in 460..=467u16 {
+            let got = token_request_refusal(
+                ll(&code.to_string(), r#","value":{"otp":{"mail":"sent"}}"#).as_bytes(),
+            );
+            assert!(
+                matches!(got, Some(Error::MfaRequired { code: c }) if c == code),
+                "{code}"
+            );
+        }
+        assert!(token_request_refusal(ll("901", "").as_bytes()).is_none());
+        assert!(token_request_refusal(b"garbage").is_none());
     }
 
     #[test]
