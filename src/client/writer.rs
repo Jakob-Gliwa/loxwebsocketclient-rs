@@ -8,8 +8,8 @@
 use crate::auth::{CMD_GET_KEY, build_token_hash, cmd_get_visu_salt, cmd_kill_token};
 use crate::client::connect::{AbortHandle, WsWriteHalf};
 use crate::client::io::IoCommand;
-use crate::client::keepalive::SHUTDOWN_COMMAND_TIMEOUT_SECS;
-use crate::client::pending::{PendingQueue, cmd_label};
+use crate::client::keepalive::{FILE_TIMEOUT_SECS, SHUTDOWN_COMMAND_TIMEOUT_SECS};
+use crate::client::pending::{FileWaiter, PendingQueue, cmd_label};
 use crate::client::state::{Liveness, SharedState};
 use crate::client::visu::{VisuPending, VisuQueue};
 use crate::crypto::{SaltState, SessionKeys};
@@ -209,6 +209,33 @@ impl Writer {
                     return Outgoing::Idle;
                 }
                 self.prepare_command(cmd, Some(resp))
+            }
+            IoCommand::File { path, resp } => {
+                self.shared
+                    .metrics
+                    .commands_sent
+                    .fetch_add(1, Ordering::Relaxed);
+                let waiter = FileWaiter {
+                    path: path.clone(),
+                    resp,
+                    deadline: Instant::now() + Duration::from_secs(FILE_TIMEOUT_SECS),
+                };
+                match lock(&self.pending).set_file(waiter) {
+                    // Plaintext on purpose: the Miniserver does not serve files
+                    // for an encrypted request (it answers 404), and the session
+                    // is already authenticated, so only the file name is exposed.
+                    Ok(()) => Outgoing::Text(path),
+                    Err(waiter) => {
+                        self.shared
+                            .metrics
+                            .command_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        let _ = waiter
+                            .resp
+                            .send(Err(Error::protocol("another file request is in flight")));
+                        Outgoing::Idle
+                    }
+                }
             }
             IoCommand::Control { uuid, value } => {
                 self.shared

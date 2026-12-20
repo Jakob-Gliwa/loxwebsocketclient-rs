@@ -48,6 +48,23 @@ bytes = "1"
 getrandom = { version = "0.4", features = ["sys_rng"] }
 url = "2"
 hex = "0.4"
+# `config` feature: unpacking the Miniserver's configuration (`LoxClient::config_xml`).
+# A LoxCC container is LZ4 (block mode in practice, frame mode allowed for) with a
+# CRC32, sometimes inside a zip. lz4_flex is pure Rust and does both modes;
+# miniz_oxide is raw inflate for the one zip entry, read from the central directory
+# directly rather than through the `zip` crate and its compression zoo.
+lz4_flex = { version = "0.14", optional = true }
+crc32fast = { version = "1.5", optional = true }
+miniz_oxide = { version = "0.9", optional = true }
+
+[features]
+default = []
+# Download and unpack the Miniserver configuration XML (`LoxClient::config_xml`).
+config = ["dep:lz4_flex", "dep:crc32fast", "dep:miniz_oxide"]
+
+[package.metadata.docs.rs]
+# Document `LoxClient::config_xml` and the `config` module too.
+all-features = true
 
 [lints.rust]
 rust_2018_idioms = { level = "warn", priority = -1 }

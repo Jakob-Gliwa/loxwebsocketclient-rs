@@ -34,6 +34,8 @@
 pub mod auth;
 pub mod client;
 pub mod collect;
+#[cfg(feature = "config")]
+pub mod config;
 pub mod crypto;
 pub mod error;
 pub mod metrics;

@@ -34,6 +34,10 @@ pub const TOKEN_REFRESH_MIN_DELAY_SECS: i64 = 15;
 /// Encrypted command response timeout.
 pub const COMMAND_TIMEOUT_SECS: u64 = 30;
 
+/// Plaintext file request timeout. Longer than a command's: the structure file
+/// runs to megabytes and a busy Miniserver takes its time assembling it.
+pub const FILE_TIMEOUT_SECS: u64 = 120;
+
 /// Timeout for the best-effort `killtoken` sent during shutdown.
 pub const SHUTDOWN_COMMAND_TIMEOUT_SECS: u64 = 3;
 

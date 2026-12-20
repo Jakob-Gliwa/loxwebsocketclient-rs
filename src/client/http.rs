@@ -211,6 +211,27 @@ impl HttpClient {
         .await
     }
 
+    /// One-time key from `jdev/sys/getkey`, for hashing a token into a
+    /// single request's `autht` parameter.
+    ///
+    /// Every call returns a fresh key, and the Miniserver accepts a hash made
+    /// from it exactly once, so a hash read off the wire cannot be replayed.
+    pub async fn get_key(&self) -> Result<String> {
+        let body = self
+            .get_ll(crate::auth::flow::CMD_GET_KEY, None, TIMEOUT_SECS)
+            .await?;
+        let root = parse_json(&body)?;
+        let key = root
+            .get("LL")
+            .and_then(|ll| ll.get("value"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::protocol("getkey missing LL.value"))?;
+        if key.is_empty() {
+            return Err(Error::protocol("getkey returned an empty key"));
+        }
+        Ok(key.to_string())
+    }
+
     /// One `GET /{path}` against the Miniserver, returning the response body.
     ///
     /// For files the built-in requests do not cover, such as
@@ -234,23 +255,26 @@ impl HttpClient {
         max_bytes: usize,
     ) -> Result<Bytes> {
         let path = path.trim_start_matches('/');
+        // Messages name the path without its query: that is where an `autht`
+        // hash travels, and it has no business in a log line.
+        let shown = path.split('?').next().unwrap_or(path);
         let response = tokio::time::timeout(timeout, self.get_inner(path, credentials, max_bytes))
             .await
-            .map_err(|_| Error::Timeout(format!("HTTP GET /{path}")))??;
+            .map_err(|_| Error::Timeout(format!("HTTP GET /{shown}")))??;
         match response.status {
             200..=299 => Ok(response.body),
             status @ 300..=399 => Err(Error::HttpStatus {
                 status,
                 message: match response.location {
                     Some(to) => {
-                        format!("GET /{path} redirects to {to} (redirects are not followed)")
+                        format!("GET /{shown} redirects to {to} (redirects are not followed)")
                     }
-                    None => format!("GET /{path} redirects (redirects are not followed)"),
+                    None => format!("GET /{shown} redirects (redirects are not followed)"),
                 },
             }),
             status => Err(Error::HttpStatus {
                 status,
-                message: format!("GET /{path}"),
+                message: format!("GET /{shown}"),
             }),
         }
     }
@@ -314,7 +338,8 @@ impl HttpClient {
             .await
             .map_err(|e| {
                 if e.is::<LengthLimitError>() {
-                    Error::http(format!("GET /{path}: response exceeds {max_bytes} bytes"))
+                    let shown = path.split('?').next().unwrap_or(path);
+                    Error::http(format!("GET /{shown}: response exceeds {max_bytes} bytes"))
                 } else {
                     Error::http(e.to_string())
                 }
@@ -338,6 +363,45 @@ struct RawResponse {
 
 trait Transport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Transport for T {}
+
+/// LL status of an error envelope the Miniserver served with HTTP 200.
+///
+/// The filesystem and app endpoints answer a refusal with status 200 and a
+/// body like `{"LL":{"Code":"403"}}`, `{"LL":{"code":403}}` or
+/// `<LL Code="403" …/>`, so the HTTP status alone does not tell a file from a
+/// refusal. Works on raw bytes: such bodies can sit next to invalid UTF-8.
+/// Returns `None` for anything that is not an LL envelope, or one saying 200.
+pub(crate) fn ll_error_code(body: &[u8]) -> Option<u16> {
+    // Envelopes are tiny; a large body is content, whatever it starts with.
+    if body.len() > 4096 {
+        return None;
+    }
+    let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+    let start = body.iter().position(|b| !b.is_ascii_whitespace())?;
+    let body = &body[start..];
+    let rest = match body.first()? {
+        b'{' => after(body, b"\"LL\"")?,
+        b'<' => after(body, b"<LL")?,
+        _ => return None,
+    };
+    let value = after(rest, b"Code").or_else(|| after(rest, b"code"))?;
+    let digits: Vec<u8> = value
+        .iter()
+        .skip_while(|b| matches!(b, b'"' | b'\'' | b':' | b'=' | b' '))
+        .take_while(|b| b.is_ascii_digit())
+        .copied()
+        .collect();
+    let code: u16 = std::str::from_utf8(&digits).ok()?.parse().ok()?;
+    (code != 200).then_some(code)
+}
+
+/// The bytes after the first occurrence of `needle`.
+fn after<'a>(haystack: &'a [u8], needle: &[u8]) -> Option<&'a [u8]> {
+    haystack
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|at| &haystack[at + needle.len()..])
+}
 
 fn basic_auth(username: &str, password: &str) -> String {
     format!("Basic {}", B64.encode(format!("{username}:{password}")))
@@ -503,6 +567,56 @@ mod tests {
         assert_eq!(key.snr.as_deref(), Some("AA"));
         assert_eq!(key.has_event_slots, Some(false));
         assert_eq!(key.local, Some(true));
+    }
+
+    #[test]
+    fn ll_errors_behind_http_200_are_recognised() {
+        // The three shapes loxInFlux and loxMqttRelay have met in the field.
+        assert_eq!(
+            ll_error_code(br#"{"LL":{"Code":"403","value":"denied"}}"#),
+            Some(403)
+        );
+        assert_eq!(
+            ll_error_code(br#"{"LL":{"code":403,"value":"denied"}}"#),
+            Some(403)
+        );
+        assert_eq!(
+            ll_error_code(br#"<?xml version="1.0"?><LL Code="403" value="denied"/>"#),
+            Some(403)
+        );
+        assert_eq!(
+            ll_error_code(br#"{"LL":{"control":"dev/fsget","Code":"403"}}"#),
+            Some(403)
+        );
+        // Around invalid UTF-8, with BOM and leading whitespace.
+        assert_eq!(
+            ll_error_code(b"\xef\xbb\xbf \n<LL Code=\"401\" value=\"\xff\xfe\"/>"),
+            Some(401)
+        );
+    }
+
+    #[test]
+    fn content_is_not_mistaken_for_an_ll_error() {
+        assert_eq!(
+            ll_error_code(br#"{"LL":{"Code":"200","value":"ok"}}"#),
+            None
+        );
+        assert_eq!(
+            ll_error_code(b"d      0 Dec 05 12:22 .\r\n- 430360 sps_0283.zip"),
+            None
+        );
+        assert_eq!(ll_error_code(b"PK\x03\x04\x14\x00"), None);
+        assert_eq!(
+            ll_error_code(br#"{"lastModified":"2026-12-05","msInfo":{}}"#),
+            None
+        );
+        assert_eq!(
+            ll_error_code(b"<?xml version=\"1.0\"?><ControlList/>"),
+            None
+        );
+        let mut big = br#"{"LL":{"Code":"403"}}"#.to_vec();
+        big.resize(8192, b' ');
+        assert_eq!(ll_error_code(&big), None);
     }
 
     #[test]

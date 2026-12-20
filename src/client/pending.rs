@@ -58,9 +58,24 @@ pub(crate) struct Resolved {
 }
 
 /// FIFO of outstanding commands.
+/// A plaintext file request (`data/LoxAPP3.json`, …) awaiting its answer.
+///
+/// Files are not encrypted commands: the answer carries no `LL.control` echo
+/// to correlate by, and arrives as a type-1 (or, per the spec, type-0) message
+/// holding the raw file. Hence a single slot beside the FIFO rather than a
+/// place in it — at most one file is in flight, so whatever file-shaped answer
+/// arrives next belongs to it.
+#[derive(Debug)]
+pub(crate) struct FileWaiter {
+    pub path: String,
+    pub resp: oneshot::Sender<Result<Bytes>>,
+    pub deadline: Instant,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PendingQueue {
     entries: VecDeque<PendingEntry>,
+    file: Option<FileWaiter>,
     mismatches: u64,
     unsolicited: u64,
     timeouts: u64,
@@ -76,9 +91,34 @@ impl PendingQueue {
     }
 
     /// Deadline of the oldest waiter; entries are pushed in deadline order
-    /// because every command shares the same timeout.
+    /// because every command shares the same timeout. A file request has its
+    /// own, longer timeout and counts too.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.entries.front().map(|entry| entry.deadline)
+        let command = self.entries.front().map(|entry| entry.deadline);
+        let file = self.file.as_ref().map(|f| f.deadline);
+        match (command, file) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Install the file waiter; hands it back if one is already in flight.
+    pub fn set_file(&mut self, waiter: FileWaiter) -> std::result::Result<(), FileWaiter> {
+        if self.file.is_some() {
+            return Err(waiter);
+        }
+        self.file = Some(waiter);
+        Ok(())
+    }
+
+    /// Path of the file in flight, if any.
+    pub fn file_path(&self) -> Option<&str> {
+        self.file.as_ref().map(|f| f.path.as_str())
+    }
+
+    /// Take the file waiter, for the answer that just arrived.
+    pub fn take_file(&mut self) -> Option<FileWaiter> {
+        self.file.take()
     }
 
     /// Counters mirrored into [`crate::LoxMetrics`]; kept here so the queue can
@@ -179,17 +219,29 @@ impl PendingQueue {
             }
             expired += 1;
         }
+        if self.file.as_ref().is_some_and(|f| f.deadline <= now) {
+            let file = self.file.take().expect("checked above");
+            let _ = file.resp.send(Err(Error::Timeout(format!(
+                "no answer for file {}",
+                file.path
+            ))));
+            expired += 1;
+        }
         self.timeouts += expired as u64;
         expired
     }
 
     /// Fail and drop every entry, e.g. when the session ends.
     pub fn fail_all(&mut self, reason: &str) -> usize {
-        let drained = self.entries.len();
+        let mut drained = self.entries.len();
         for entry in self.entries.drain(..) {
             if let Some(resp) = entry.resp {
                 let _ = resp.send(Err(Error::Closed(reason.to_string())));
             }
+        }
+        if let Some(file) = self.file.take() {
+            let _ = file.resp.send(Err(Error::Closed(reason.to_string())));
+            drained += 1;
         }
         drained
     }

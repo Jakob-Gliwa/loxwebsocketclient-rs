@@ -31,6 +31,18 @@ file was introduced.
 
 ### Added
 
+- `LoxClient::structure_file` downloads `data/LoxAPP3.json` over the
+  authenticated WebSocket, `LoxClient::structure_version` reads its version
+  stamp, and `LoxClient::fetch_file` fetches any other file the same way.
+- `LoxClient::config_xml` (feature `config`) lists `dev/fslist/prog/`, picks
+  the newest deployment, downloads it and unpacks the LoxCC container (bare or
+  zipped) into the configuration XML. The unpacking comes from loxMqttRelay,
+  with its tests; the `config` module exposes it on its own too.
+- `LoxClient::get_with_token` authenticates an HTTP request with a one-time
+  hash of the session token (`?autht=…&user=…`) instead of the password. The
+  Miniserver accepts each hash once, so nothing on the wire can be replayed,
+  even over plain `http`. LL refusals served with HTTP 200 become
+  `Error::HttpStatus`.
 - `HttpClient::get` fetches any file from the Miniserver (e.g.
   `data/LoxAPP3.json`) over the session's TLS settings, so applications need
   no HTTP client of their own. Bodies are capped at `max_bytes`, non-`2xx` is
