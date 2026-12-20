@@ -365,6 +365,8 @@ struct Session {
     /// Key + salt returned by `jdev/sys/getvisusalt`.
     visu_key_hex: String,
     visu_salt: String,
+    /// End the session once the frames `on_text` returned are written.
+    close_after_write: bool,
 }
 
 async fn run_session(mut stream: TcpStream, state: Arc<FakeState>, leftover: Vec<u8>) {
@@ -381,6 +383,7 @@ async fn run_session(mut stream: TcpStream, state: Arc<FakeState>, leftover: Vec
         user_salt: random_hex(8),
         visu_key_hex: random_hex(32),
         visu_salt: random_hex(8),
+        close_after_write: false,
     };
 
     let mut buf = leftover;
@@ -418,6 +421,7 @@ async fn run_session(mut stream: TcpStream, state: Arc<FakeState>, leftover: Vec
                     if ws::write_blobs(&mut stream, &blobs, Duration::ZERO)
                         .await
                         .is_err()
+                        || session.close_after_write
                     {
                         break;
                     }
@@ -518,6 +522,13 @@ impl Session {
             code: code.clone(),
         }));
 
+        if cmd.starts_with("jdev/sys/killtoken/")
+            && code == "200"
+            && self.state.cfg.close_on_killtoken
+        {
+            self.close_after_write = true;
+            return vec![ws::close_frame(1000)];
+        }
         if cmd == "jdev/sps/enablebinstatusupdate" && self.state.cfg.bare_enable_updates_reply {
             // Some firmwares answer with the bare update counter instead of an
             // LL envelope; the client has to accept that too.

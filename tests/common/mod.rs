@@ -168,6 +168,9 @@ pub struct FakeConfig {
     /// `enablebinstatusupdate`, which some firmwares do: enabling updates is
     /// what starts the push, and the acknowledgement can lose the race.
     pub tables_before_enable_ack: bool,
+    /// Answer a `killtoken` for the session's own token the way a Gen2
+    /// Miniserver does: close the socket (1000) and send no LL answer.
+    pub close_on_killtoken: bool,
 }
 
 impl Default for FakeConfig {
@@ -189,6 +192,7 @@ impl Default for FakeConfig {
             keyexchange_refusal: None,
             bare_enable_updates_reply: false,
             tables_before_enable_ack: false,
+            close_on_killtoken: false,
         }
     }
 }

@@ -547,3 +547,36 @@ async fn a_rejected_token_is_replaced_on_the_next_session() {
 
     let _ = common::within(15, "stop", client.stop()).await;
 }
+
+/// A Gen2 Miniserver answers `killtoken` for the session's own token by
+/// closing the socket, without an LL answer. `stop()` used to wait the full
+/// shutdown timeout for that answer and log the kill as failed; it must treat
+/// the close as the kill taking effect and return promptly.
+#[tokio::test]
+async fn stop_is_prompt_when_the_miniserver_closes_on_killtoken() {
+    let fake = FakeMiniserver::start(FakeConfig {
+        close_on_killtoken: true,
+        ..FakeConfig::default()
+    })
+    .await;
+    let (handler, _events) = RecordingHandler::new();
+    let client = common::within(
+        20,
+        "connect",
+        LoxClient::connect(common::test_config(&fake), handler),
+    )
+    .await
+    .expect("connect");
+
+    let started = std::time::Instant::now();
+    common::within(15, "stop", client.stop())
+        .await
+        .expect("stop");
+    let took = started.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(2),
+        "stop waited for an answer that never comes: {took:?}"
+    );
+    assert_eq!(fake.state.killed_tokens().len(), 1);
+    assert_eq!(fake.state.session_count(), 1, "no reconnect after the stop");
+}
