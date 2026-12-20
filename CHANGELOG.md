@@ -9,6 +9,19 @@ file was introduced.
 
 ## [Unreleased]
 
+### Security
+
+- The token no longer crosses plain `ws://` readable. `getjwt` and
+  `refreshjwt` went out as `jdev/sys/enc/`, which encrypts only the command:
+  the Miniserver's answer, token included, came back in the clear, and anyone
+  listening on the LAN could log in with it for the token's lifetime (weeks for
+  an App token). Both now go as `jdev/sys/fenc/`, which has the Miniserver
+  encrypt the answer with the session key too, whether the client sends them
+  itself or an application does through `send_command`.
+- Fragmented WebSocket messages are capped at 64 MiB in total. The collector
+  checked its limit per frame only, so a peer could append continuation frames
+  until the process ran out of memory and aborted, before any authentication.
+
 ## [0.4.1] - 2026-12-20
 
 ### Fixed

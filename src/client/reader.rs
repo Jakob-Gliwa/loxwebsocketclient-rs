@@ -8,6 +8,7 @@
 
 use crate::auth::{CMD_GET_VISUAL_PASSWD, ll_status_code, parse_json, parse_key_salt};
 use crate::client::connect::AbortableRead;
+use crate::client::frames::MessageReader;
 use crate::client::handler::{HandlerGuard, LoxHandler};
 use crate::client::keepalive::read_timeout;
 use crate::client::pending::{PendingQueue, cmd_label, extract_ll_control};
@@ -21,7 +22,7 @@ use crate::proto::{
 };
 use crate::sync::lock;
 use bytes::Bytes;
-use fastwebsockets::{FragmentCollectorRead, Frame, OpCode};
+use fastwebsockets::{Frame, OpCode};
 use sonic_rs::JsonValueTrait;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -90,7 +91,7 @@ impl Reader {
     /// Read until the session ends.
     pub async fn run<H: LoxHandler>(
         &mut self,
-        ws: &mut FragmentCollectorRead<AbortableRead>,
+        ws: &mut MessageReader<AbortableRead>,
         handler: &mut HandlerGuard<H>,
     ) -> ReadOutcome {
         let mut expect = FrameExpect::START;
@@ -291,7 +292,11 @@ impl Reader {
         // sent and can usually settle the correlation by comparison alone.
         let control = extract_ll_control(payload);
 
-        if self.settle_file(control, payload) {
+        // An encrypted (`fenc`) answer has no readable control and would
+        // otherwise pass for a file body; it belongs to the queue head.
+        let sealed =
+            control.is_none() && looks_like_base64(payload) && lock(&self.pending).front_is_full();
+        if !sealed && self.settle_file(control, payload) {
             return Ok(());
         }
 
@@ -333,7 +338,12 @@ impl Reader {
         }
 
         if let Some(resp) = resolved.resp {
-            let _ = resp.send(Ok(Bytes::copy_from_slice(payload)));
+            let answer = if resolved.full {
+                self.keys.open_full_response(payload).map(Bytes::from)
+            } else {
+                Ok(Bytes::copy_from_slice(payload))
+            };
+            let _ = resp.send(answer);
         }
         Ok(())
     }
@@ -427,6 +437,16 @@ fn file_result(path: &str, payload: &[u8]) -> Result<Bytes> {
 /// `LL.control` echoes a path with or without its leading slash.
 fn same_path(control: &str, path: &str) -> bool {
     control.trim_start_matches('/') == path.trim_start_matches('/')
+}
+
+/// Whether a text answer is a bare Base64 blob, as `fenc` answers are: no LL
+/// envelope, no file body (JSON or XML) and not empty.
+fn looks_like_base64(payload: &[u8]) -> bool {
+    let trimmed = payload.trim_ascii();
+    !trimmed.is_empty()
+        && trimmed
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'%'))
 }
 
 #[cfg(test)]

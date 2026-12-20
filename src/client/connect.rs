@@ -78,7 +78,7 @@ impl AsyncRead for AbortableRead {
 
 /// Split a WebSocket into an abortable read half and a write half.
 ///
-/// Must happen before the Loxone handshake: a `FragmentCollector` only hands
+/// Must happen before the Loxone handshake: a frame reader only hands
 /// back the raw stream, so splitting later would discard whatever the frame
 /// parser has already buffered — after `enablebinstatusupdate` that is a full
 /// event table.
@@ -162,7 +162,7 @@ impl Endpoints {
 ///
 /// Returns the unsplit [`WebSocket`] so the caller can decide how to split it.
 /// Splitting must happen before any Loxone frame is read: a
-/// `FragmentCollector` can only surrender the raw stream, which would discard
+/// frame reader can only surrender the raw stream, which would discard
 /// everything already sitting in its read buffer.
 pub async fn ws_connect(endpoints: &Endpoints, tls: &TlsContext) -> Result<WebSocket<WsStream>> {
     let addr = format!("{}:{}", endpoints.host, endpoints.port);
