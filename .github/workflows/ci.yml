@@ -36,10 +36,13 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy
+        run: cargo clippy --all-targets --all-features --locked
+
+      - name: Clippy (default features)
         run: cargo clippy --all-targets --locked
 
       - name: Rustdoc
-        run: cargo doc --no-deps --locked
+        run: cargo doc --no-deps --all-features --locked
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -55,10 +58,10 @@ jobs:
       # `--all-targets` covers lib, integration tests and the `listen` example,
       # but deliberately excludes doctests, hence the second invocation.
       - name: Tests
-        run: cargo test --all-targets --locked
+        run: cargo test --all-targets --all-features --locked
 
       - name: Doc tests
-        run: cargo test --doc --locked
+        run: cargo test --doc --all-features --locked
 
   msrv:
     name: MSRV 1.100
@@ -75,4 +78,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check
-        run: cargo +1.100 check --all-targets --locked
+        run: cargo +1.100 check --all-targets --all-features --locked

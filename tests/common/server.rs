@@ -77,18 +77,21 @@ pub(crate) async fn handle_connection(mut stream: TcpStream, state: Arc<FakeStat
         return;
     }
 
-    let path = target.trim_start_matches('/').to_string();
+    let target = target.trim_start_matches('/');
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let path = path.to_string();
     state.push(Entry::HttpGet { path: path.clone() });
+    let token_ok = token_authorized(&state, query);
     let authorized = header_value(&head, "authorization")
         == Some(super::basic_auth_header(super::TEST_USER, super::TEST_PASSWORD).as_str());
     let has_auth = header_value(&head, "authorization").is_some();
-    let (status, body) = http_response(&state.cfg, &path, authorized, has_auth);
+    let (status, body) = http_response(&state, &path, authorized || token_ok, has_auth);
     let extra = if status == 302 {
         "Location: http://elsewhere.example/target\r\n"
     } else {
         ""
     };
-    let _ = write_http_with(&mut stream, status, extra, &body).await;
+    let _ = write_http_with(&mut stream, status, extra, body.as_slice()).await;
     let _ = stream.shutdown().await;
 }
 
@@ -132,7 +135,7 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 }
 
 async fn write_http(stream: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
-    write_http_with(stream, status, "", body).await
+    write_http_with(stream, status, "", body.as_bytes()).await
 }
 
 /// `extra` is zero or more complete header lines, each ending in `\r\n`.
@@ -140,7 +143,7 @@ async fn write_http_with(
     stream: &mut TcpStream,
     status: u16,
     extra: &str,
-    body: &str,
+    body: &[u8],
 ) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
@@ -159,18 +162,94 @@ async fn write_http_with(
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body.as_bytes()).await?;
+    stream.write_all(body).await?;
     stream.flush().await
 }
 
 /// Body of the fake `data/LoxAPP3.json`, served only with valid Basic Auth.
 pub const STRUCTURE_FILE_BODY: &str = r#"{"msInfo":{"serialNr":"504F94A0B1C2"},"controls":{}}"#;
 
+/// What the fake answers to `jdev/sps/LoxAPPversion3`.
+pub const STRUCTURE_VERSION: &str = "2026-12-05 12:22:55";
+
 /// Size of `test/big`, the oversized answer for size-cap tests.
 pub const BIG_BODY_BYTES: usize = 64 * 1024;
 
-fn http_response(cfg: &FakeConfig, path: &str, authorized: bool, has_auth: bool) -> (u16, String) {
+/// `?autht={hash}&user={user}` that the fake accepts: the issued token hashed
+/// with a one-time key from `GET /jdev/sys/getkey`, for [`super::TEST_USER`].
+fn token_authorized(state: &FakeState, query: &str) -> bool {
+    let param = |name: &str| {
+        query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+    };
+    let (Some(hash), Some(user)) = (param("autht"), param("user")) else {
+        return false;
+    };
+    let Some(token) = state.issued_token() else {
+        return false;
+    };
+    user == super::TEST_USER
+        && state.consume_autht(hash, |key_hex| {
+            let key = hex::decode(key_hex).expect("fake key is hex");
+            hmac_hex(state.cfg.hash_alg, &key, token.as_bytes())
+        })
+}
+
+fn http_response(
+    state: &FakeState,
+    path: &str,
+    authorized: bool,
+    has_auth: bool,
+) -> (u16, Vec<u8>) {
+    // The one binary route: the configuration file under `dev/fsget/prog/`.
+    if path == "dev/fslist/prog/"
+        && authorized
+        && let Some(body) = state.listing_override()
+    {
+        return (200, body);
+    }
+    if let Some(name) = path.strip_prefix("dev/fsget/prog/") {
+        return match state.prog_file() {
+            Some((served, bytes)) if served == name && authorized => (200, bytes),
+            Some((served, _)) if served == name => (401, Vec::new()),
+            _ => (404, Vec::new()),
+        };
+    }
+    let (status, body) = http_text_response(state, path, authorized, has_auth);
+    (status, body.into_bytes())
+}
+
+fn http_text_response(
+    state: &FakeState,
+    path: &str,
+    authorized: bool,
+    has_auth: bool,
+) -> (u16, String) {
+    let cfg = &state.cfg;
     match path {
+        "jdev/sys/getkey" => {
+            let key = random_hex(20);
+            state.issue_http_key(key.clone());
+            (
+                200,
+                format!(r#"{{"LL":{{"control":"dev/sys/getkey","value":"{key}","Code":"200"}}}}"#),
+            )
+        }
+        "dev/fslist/prog/" if authorized => {
+            let listing = match state.prog_file() {
+                // An older deployment sits next to the served one, as on a real
+                // Miniserver; the fake serves only the newest, so fetching the
+                // wrong one shows up as a 404.
+                Some((name, bytes)) => format!(
+                    "d      0 Dec 05 12:22 .\r\n- 405797 Oct 26 21:38 sps_0248_20241026213840.zip\r\n- {} Nov 22 21:26 {name}\r\n-      2 Dec 05 12:22 Music.json\r\n",
+                    bytes.len()
+                ),
+                None => "d      0 Dec 05 12:22 .\r\n".to_string(),
+            };
+            (200, listing)
+        }
+        "dev/fslist/prog/" => (401, String::new()),
         "data/LoxAPP3.json" if authorized => (200, STRUCTURE_FILE_BODY.to_string()),
         "data/LoxAPP3.json" => (401, String::new()),
         "test/redirect" => (302, String::new()),
@@ -389,6 +468,36 @@ impl Session {
             return self.on_key_exchange(wire, encoded);
         }
 
+        // Files are requested in plaintext and answered with the raw file,
+        // announced the way a Gen2 Miniserver does it: an estimated header
+        // (info 0x80), then the exact one, then the payload as a type-1 message.
+        if wire.starts_with("data/") {
+            self.state.push(Entry::Command(CommandRecord {
+                session: self.index,
+                label: wire.to_string(),
+                salted: wire.to_string(),
+                cmd: wire.to_string(),
+                code: "200".into(),
+            }));
+            if wire == "data/LoxAPP3.json" {
+                let body = STRUCTURE_FILE_BODY.as_bytes();
+                let file = loxwebsocket::MessageType::BinaryFile as u8;
+                return vec![
+                    ws::frame(
+                        ws::OP_BINARY,
+                        &lox_header(file, 0x80, body.len() as u32 + 1042),
+                    ),
+                    ws::frame(ws::OP_BINARY, &lox_header(file, 0, body.len() as u32)),
+                    ws::frame(ws::OP_BINARY, body),
+                ];
+            }
+            if wire == "data/refused.json" {
+                // A refusal without a JSON `control`: only its LL code tells.
+                return text_message(br#"<?xml version="1.0"?><LL Code="403" value="denied"/>"#);
+            }
+            return ll_message(wire, "\"File not found!\"", "404");
+        }
+
         let (salted, control) = match wire.strip_prefix("jdev/sys/enc/") {
             Some(blob) => match self.decrypt_command(blob) {
                 Some(plain) => (plain, wire.to_string()),
@@ -594,6 +703,9 @@ impl Session {
                 return (json_string(""), "500".into());
             }
             return (json_string(cmd), "200".into());
+        }
+        if cmd == "jdev/sps/LoxAPPversion3" {
+            return (json_string(STRUCTURE_VERSION), "200".into());
         }
         if cmd == "jdev/sps/enablebinstatusupdate" {
             return (json_string("1"), "200".into());

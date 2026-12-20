@@ -436,6 +436,14 @@ pub struct FakeState {
     checktoken_refusal: AtomicU16,
     answer_keepalive: AtomicBool,
     tokens_issued: AtomicU64,
+    /// One-time keys handed out by `GET /jdev/sys/getkey`; each accepts one
+    /// `autht` hash and is gone after.
+    http_keys: Mutex<Vec<String>>,
+    /// `(file name, bytes)` served under `dev/fslist/prog/` and
+    /// `dev/fsget/prog/{name}`.
+    prog_file: Mutex<Option<(String, Vec<u8>)>>,
+    /// Body served for `dev/fslist/prog/` instead of the generated listing.
+    listing_override: Mutex<Option<Vec<u8>>>,
 }
 
 impl FakeState {
@@ -456,7 +464,52 @@ impl FakeState {
             checktoken_refusal: AtomicU16::new(0),
             answer_keepalive: keepalive,
             tokens_issued: AtomicU64::new(0),
+            http_keys: Mutex::new(Vec::new()),
+            prog_file: Mutex::new(None),
+            listing_override: Mutex::new(None),
         })
+    }
+
+    /// Answer `dev/fslist/prog/` with exactly `body` (still HTTP 200).
+    pub fn override_listing(&self, body: &[u8]) {
+        *self.listing_override.lock().expect("listing lock") = Some(body.to_vec());
+    }
+
+    pub(crate) fn listing_override(&self) -> Option<Vec<u8>> {
+        self.listing_override.lock().expect("listing lock").clone()
+    }
+
+    /// Serve `bytes` as the newest configuration file `name` in `prog/`.
+    pub fn serve_prog_file(&self, name: &str, bytes: Vec<u8>) {
+        *self.prog_file.lock().expect("prog lock") = Some((name.to_string(), bytes));
+    }
+
+    pub(crate) fn prog_file(&self) -> Option<(String, Vec<u8>)> {
+        self.prog_file.lock().expect("prog lock").clone()
+    }
+
+    pub(crate) fn issue_http_key(&self, key_hex: String) {
+        self.http_keys.lock().expect("key lock").push(key_hex);
+    }
+
+    /// Accept `hash` if it is the token hashed with an unused key, and burn
+    /// that key — the way a Miniserver refuses a replayed `autht`.
+    pub(crate) fn consume_autht(&self, hash: &str, hash_with: impl Fn(&str) -> String) -> bool {
+        let mut keys = self.http_keys.lock().expect("key lock");
+        match keys
+            .iter()
+            .position(|key| hash_with(key).eq_ignore_ascii_case(hash))
+        {
+            Some(at) => {
+                keys.remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn issued_token(&self) -> Option<String> {
+        self.token.lock().expect("token lock").clone()
     }
 
     pub(crate) fn push(&self, entry: Entry) {

@@ -39,6 +39,20 @@ use crate::error::{Error, Result};
 use crate::metrics::{ConnState, LoxMetrics};
 use bytes::Bytes;
 use io::{IoCommand, run_supervisor};
+use sonic_rs::JsonValueTrait;
+
+/// Path of the structure file, see [`LoxClient::structure_file`].
+pub const STRUCTURE_FILE: &str = "data/LoxAPP3.json";
+/// Command answering the structure file's version stamp.
+pub const CMD_STRUCTURE_VERSION: &str = "jdev/sps/LoxAPPversion3";
+#[cfg(feature = "config")]
+const CONFIG_LISTING_PATH: &str = "dev/fslist/prog/";
+#[cfg(feature = "config")]
+const MAX_LISTING_BYTES: usize = 1 << 20;
+/// Upper bound for the packed configuration download; real ones are well under
+/// a megabyte, the unpacked XML a few.
+#[cfg(feature = "config")]
+const MAX_CONFIG_DOWNLOAD_BYTES: usize = 64 << 20;
 use state::SharedState;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -193,6 +207,9 @@ pub struct LoxClient<H: LoxHandler> {
     stopped: Arc<AtomicBool>,
     username: String,
     http: HttpClient,
+    /// Serializes [`LoxClient::fetch_file`]: one file in flight at a time is
+    /// what lets the reader attribute a file-shaped answer without an echo.
+    file_lock: tokio::sync::Mutex<()>,
     /// `None` once [`LoxClient::stop`] has taken it, which is how [`Drop`]
     /// tells an already-stopped client from a dropped one.
     join: Option<JoinHandle<()>>,
@@ -264,6 +281,7 @@ impl<H: LoxHandler> LoxClient<H> {
                 stopped,
                 username,
                 http,
+                file_lock: tokio::sync::Mutex::new(()),
                 join: Some(join),
                 _handler: PhantomData,
             }),
@@ -295,6 +313,145 @@ impl<H: LoxHandler> LoxClient<H> {
     /// [`HttpClient::get`] for files such as `data/LoxAPP3.json`.
     pub fn http(&self) -> &HttpClient {
         &self.http
+    }
+
+    /// Download a file such as `data/LoxAPP3.json` over the WebSocket.
+    ///
+    /// The request goes out in plaintext on the authenticated session: the
+    /// Miniserver does not serve files for an encrypted request, and nothing
+    /// but the file name is exposed. Calls queue behind each other, since only
+    /// one file can be in flight at a time. Refuses `jdev/` and `dev/` paths,
+    /// which are commands rather than files — use [`Self::send_command`].
+    ///
+    /// The filesystem API (`dev/fslist`, `dev/fsget`) is not available over the
+    /// WebSocket; see [`Self::get_with_token`] for those.
+    pub async fn fetch_file(&self, path: &str) -> Result<Bytes> {
+        let path = path.trim_start_matches('/');
+        if path.is_empty() || path.starts_with("jdev/") || path.starts_with("dev/") {
+            return Err(Error::protocol(format!(
+                "fetch_file wants a file path, got {path:?}"
+            )));
+        }
+        let _one_at_a_time = self.file_lock.lock().await;
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(IoCommand::File {
+                path: path.to_string(),
+                resp: tx,
+            })
+            .await
+            .map_err(|_| Error::ChannelClosed)?;
+        rx.await.map_err(|_| Error::ChannelClosed)?
+    }
+
+    /// The structure file `data/LoxAPP3.json`: every control, room and
+    /// category, with the UUIDs the event tables refer to.
+    pub async fn structure_file(&self) -> Result<Bytes> {
+        self.fetch_file(STRUCTURE_FILE).await
+    }
+
+    /// Version stamp of the loaded structure file (`jdev/sps/LoxAPPversion3`).
+    ///
+    /// The same value as the structure file's `lastModified`, so comparing it
+    /// against a cached copy says whether [`Self::structure_file`] needs
+    /// downloading again.
+    pub async fn structure_version(&self) -> Result<String> {
+        let payload = self.send_command(CMD_STRUCTURE_VERSION).await?;
+        let root = crate::auth::parse_json(&payload)?;
+        let ll = root
+            .get("LL")
+            .ok_or_else(|| Error::protocol("LoxAPPversion3 answer has no LL"))?;
+        if let Some(code) = crate::auth::ll_status_code(ll)
+            && code != "200"
+        {
+            return Err(Error::protocol(format!(
+                "LoxAPPversion3: Miniserver answered {code}"
+            )));
+        }
+        ll.get("value")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| Error::protocol("LoxAPPversion3 answer has no value"))
+    }
+
+    /// `GET /{path}` over HTTP, authenticated with this session's token instead
+    /// of the password.
+    ///
+    /// For the endpoints the WebSocket does not serve, chiefly the filesystem
+    /// API (`dev/fslist/…`, `dev/fsget/…`). Each call fetches a fresh one-time
+    /// key from `jdev/sys/getkey` and sends `?autht={hash}&user={user}`; the
+    /// Miniserver accepts that hash exactly once, so even over plain `http`
+    /// nothing read off the wire can be replayed, and the password never
+    /// travels. Size cap, timeout and redirect rules are those of
+    /// [`HttpClient::get`]; an LL error envelope served with HTTP 200 becomes
+    /// an [`Error::HttpStatus`] carrying the LL code.
+    pub async fn get_with_token(
+        &self,
+        path: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<Bytes> {
+        let token = self.shared.token();
+        if token.token.is_empty() {
+            return Err(Error::NotConnected);
+        }
+        let key = self.http.get_key().await?;
+        let hash = crate::crypto::hash_token(token.hash_alg, &key, &token.token)?;
+        let user = percent_encoding::utf8_percent_encode(
+            &self.username,
+            percent_encoding::NON_ALPHANUMERIC,
+        );
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let body = self
+            .http
+            .get(
+                &format!("{path}{sep}autht={hash}&user={user}"),
+                None,
+                timeout,
+                max_bytes,
+            )
+            .await?;
+        // A refusal can come back as HTTP 200 with an LL envelope; report it
+        // as the status it is rather than hand it on as file content.
+        if let Some(status) = http::ll_error_code(&body) {
+            let shown = path.split('?').next().unwrap_or(path);
+            return Err(Error::HttpStatus {
+                status,
+                message: format!(
+                    "GET /{} (LL status behind HTTP 200)",
+                    shown.trim_start_matches('/')
+                ),
+            });
+        }
+        Ok(body)
+    }
+
+    /// The Miniserver's configuration as XML (the project the Loxone Config
+    /// app deploys), downloaded and unpacked.
+    ///
+    /// Lists `dev/fslist/prog/`, picks the newest `sps_<version>_<timestamp>`
+    /// file, fetches it with [`Self::get_with_token`] and unwraps the LoxCC
+    /// container (bare, or inside the deployment zip). Returns the XML bytes
+    /// unparsed: what to read out of it is the application's business.
+    #[cfg(feature = "config")]
+    pub async fn config_xml(&self) -> Result<Vec<u8>> {
+        let listing = self
+            .get_with_token(
+                CONFIG_LISTING_PATH,
+                Duration::from_secs(http::TIMEOUT_SECS),
+                MAX_LISTING_BYTES,
+            )
+            .await?;
+        let name = crate::config::select_newest_config(&listing)?;
+        let raw = self
+            .get_with_token(
+                &format!("dev/fsget/prog/{name}"),
+                Duration::from_secs(crate::client::keepalive::FILE_TIMEOUT_SECS),
+                MAX_CONFIG_DOWNLOAD_BYTES,
+            )
+            .await?;
+        crate::config::unpack_config(&raw)
     }
 
     /// Send an encrypted request/response command; returns the type-0 payload.
