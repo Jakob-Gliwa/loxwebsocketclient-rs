@@ -9,6 +9,30 @@ file was introduced.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
+### Added
+
+- `ExpiredCertificates`, for Miniservers without internet access, which cannot
+  renew their certificate. `LoxoneCloud` can accept an expired certificate
+  with the right chain and serial, but only with the key of the last
+  certificate that passed in full (`KnownKey`), or, when no key is known yet,
+  once with any (`KnownKeyOrFirstContact`). The default, `Reject`, is the
+  previous behaviour. A certificate that is not valid yet is always refused,
+  and every acceptance of an expired one logs a warning.
+- `LoxClient::miniserver_spki()` and `TlsContext::known_spki()` report the
+  key of the last certificate that passed `LoxoneCloud` in full, so it can be
+  stored and configured with `LoxoneCloudOptions::with_known_spki`.
+
+### Changed
+
+- **Breaking:** `TlsMode::LoxoneCloud { serial }` is now
+  `TlsMode::LoxoneCloud(LoxoneCloudOptions)`. `LoxoneCloudOptions` is
+  `#[non_exhaustive]` and built from `Default` with `with_serial`,
+  `with_known_spki` and `with_expired`, so later options will not break
+  callers again. Replace `TlsMode::LoxoneCloud { serial: Some(s) }` with
+  `TlsMode::LoxoneCloud(LoxoneCloudOptions::default().with_serial(s))`.
+
 ## [0.5.0] - 2026-12-20
 
 ### Security
@@ -298,7 +322,8 @@ file was introduced.
 
 Initial release.
 
-[Unreleased]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.3.2...v0.4.0

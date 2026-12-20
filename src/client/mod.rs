@@ -27,7 +27,7 @@ pub use keepalive::{
 };
 pub use pending::{CONTROL_KEY_SCAN_LIMIT, CONTROL_VALUE_LIMIT, extract_ll_control};
 pub use reconnect::describe_close_code;
-pub use tls::{TlsContext, TlsMode};
+pub use tls::{ExpiredCertificates, LoxoneCloudOptions, TlsContext, TlsMode};
 
 use crate::auth::flow::CMD_GET_KEY;
 use crate::auth::store::token_binding;
@@ -361,6 +361,14 @@ impl<H: LoxHandler> LoxClient<H> {
     /// even the first connection has to take the certificate on trust.
     pub fn miniserver_serial(&self) -> Option<String> {
         self.http.tls().serial()
+    }
+
+    /// The SPKI fingerprint of the Miniserver's last certificate that passed
+    /// [`TlsMode::LoxoneCloud`] in full. Persist it and configure it as
+    /// [`LoxoneCloudOptions::with_known_spki`] next time, so that an expired
+    /// certificate can be held against it; see [`ExpiredCertificates`].
+    pub fn miniserver_spki(&self) -> Option<[u8; 32]> {
+        self.http.tls().known_spki()
     }
 
     /// Download a file such as `data/LoxAPP3.json` over the WebSocket.
@@ -715,7 +723,7 @@ mod tests {
     #[test]
     fn defaults_are_internally_consistent() {
         let cfg = ConnectConfig::new("host", "u", "p");
-        assert_eq!(cfg.tls, TlsMode::LoxoneCloud { serial: None });
+        assert_eq!(cfg.tls, TlsMode::LoxoneCloud(Default::default()));
         assert!(!cfg.allow_plaintext);
         assert_eq!(cfg.token_permission, TokenPermission::App);
         // A quiet but healthy connection must survive at least one keepalive
