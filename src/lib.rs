@@ -23,7 +23,7 @@
 //!
 //! #[tokio::main]
 //! async fn main() -> loxwebsocket::Result<()> {
-//!     let cfg = ConnectConfig::new("http://192.168.1.5", "user", "pass");
+//!     let cfg = ConnectConfig::new("https://192.168.1.5", "user", "pass");
 //!     let client = LoxClient::connect(cfg, PrintHandler).await?;
 //!     client.send_control("uuid", "on").await?;
 //!     client.stop().await?;

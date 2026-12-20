@@ -27,6 +27,30 @@ file was introduced.
   turn every insert into a scan of the map. Measured on UUID keys it is as fast
   as before. `LoxHasher` is no longer `Copy`.
 
+### Added
+
+- `TlsMode::LoxoneCloud { serial }` verifies a Miniserver reached by IP
+  without trusting anything on first use. Its certificate is a public one for
+  `*.{serial}.dyndns.loxonecloud.com`, so the chain is checked against the
+  Mozilla roots as usual and the name against the serial instead of the address
+  dialled. That keeps working across the certificate's renewals every few
+  months, which a key pin may not. With `serial: None` the serial is learned
+  from the first certificate that chains to a public root and carries a Loxone
+  Cloud name; `LoxClient::miniserver_serial()` reports it so it can be stored
+  and configured.
+- `ConnectConfig::allow_plaintext` and `Error::PlaintextNotAllowed`.
+- `HttpClient::tls()`.
+
+### Changed
+
+- **Breaking:** TLS by default. A bare host now means `https://` rather than
+  `http://`, and a `http://` URL is refused with `Error::PlaintextNotAllowed`
+  unless `allow_plaintext` is set, which is meant for Generation 1 Miniservers
+  without TLS. Set it, or switch to `https://`, when upgrading.
+- **Breaking:** the default `TlsMode` is `LoxoneCloud { serial: None }` instead
+  of `WebPki`, and `TlsMode` is `#[non_exhaustive]`.
+- **Breaking:** `LoxHasher` is no longer `Copy` (see Security).
+
 ## [0.4.1] - 2026-12-20
 
 ### Fixed

@@ -81,6 +81,15 @@ pub enum Error {
     #[error("the Miniserver requires a login code for this user (LL status {code}{})", mfa_hint(*code))]
     MfaRequired { code: u16 },
 
+    /// The URL is `http://`, which [`ConnectConfig::allow_plaintext`] does not
+    /// permit.
+    ///
+    /// [`ConnectConfig::allow_plaintext`]: crate::ConnectConfig::allow_plaintext
+    #[error(
+        "plain http:// is not allowed; use https:// (Gen2 Miniserver) or set allow_plaintext for a Miniserver without TLS"
+    )]
+    PlaintextNotAllowed,
+
     #[error("reconnect failed after {attempts} attempts")]
     ReconnectExhausted { attempts: u32 },
 
@@ -181,6 +190,7 @@ impl Error {
         matches!(
             self,
             Self::NotLocal
+                | Self::PlaintextNotAllowed
                 | Self::UserDisabled
                 | Self::HandlerPanic
                 | Self::PasswordChangeRequired

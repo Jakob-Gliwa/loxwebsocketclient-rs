@@ -1,12 +1,21 @@
 //! Certificate verification policy for HTTPS / WSS connections.
 //!
-//! Loxone Miniservers are usually reached by IP address while their CloudDNS
-//! certificate is issued for `{ip}.{snr}.dyndns.loxonecloud.com`, so plain
-//! WebPKI verification fails for most local deployments. [`TlsMode`] therefore
-//! offers SPKI pinning as a middle ground between full verification and
-//! disabling it.
+//! Loxone Miniservers are usually reached by IP address, while their
+//! certificate is a public one (Let's Encrypt) issued for
+//! `*.{serial}.dyndns.loxonecloud.com`. Plain WebPKI verification therefore
+//! fails on the name. [`TlsMode::LoxoneCloud`], the default, verifies the chain
+//! as usual but checks the name against the Miniserver's serial number instead
+//! of the address dialled: no trust on first use, and it keeps working when the
+//! certificate is renewed every few months, whatever its key.
 //!
 //! # Security caveats
+//!
+//! * [`TlsMode::LoxoneCloud`] without a serial learns it from the first
+//!   certificate that chains to a public root and carries a Loxone Cloud name.
+//!   Forging that takes a valid Loxone Cloud certificate and its private key,
+//!   not just any certificate, but only a configured serial removes the
+//!   question entirely. [`TlsContext::serial`] reports the learned one so an
+//!   application can persist it.
 //!
 //! * [`TlsMode::PinOnFirstUse`] is *trust on first use*. The pin is learned
 //!   either from the first TLS handshake or from `jdev/sys/getcertificate`,
@@ -37,10 +46,22 @@ use x509_cert::der::{Decode, Encode};
 ///
 /// See the [module documentation](self) for the security properties of each
 /// variant.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TlsMode {
-    /// Full WebPKI verification against the Mozilla root store. Default.
-    #[default]
+    /// WebPKI verification of the chain, with the name checked against the
+    /// Miniserver's Loxone Cloud name, `*.{serial}.dyndns.loxonecloud.com`,
+    /// rather than the address dialled. Default, with `serial: None`.
+    ///
+    /// `serial` is the twelve hex digits on the device and in Loxone Config
+    /// (colons and dashes are ignored). `None` learns it from the first
+    /// certificate that passes; see the [module documentation](self).
+    LoxoneCloud {
+        /// The Miniserver's serial number, or `None` to learn it.
+        serial: Option<String>,
+    },
+    /// Full WebPKI verification against the Mozilla root store, name included:
+    /// for a Miniserver reached by a name its certificate carries.
     WebPki,
     /// Trust the first certificate seen and pin its SPKI for the process
     /// lifetime.
@@ -52,6 +73,12 @@ pub enum TlsMode {
     },
     /// Accept any certificate. Explicit opt-out of all verification.
     Insecure,
+}
+
+impl Default for TlsMode {
+    fn default() -> Self {
+        Self::LoxoneCloud { serial: None }
+    }
 }
 
 impl TlsMode {
@@ -69,6 +96,8 @@ impl TlsMode {
 pub struct TlsContext {
     mode: TlsMode,
     pin: Arc<Mutex<Option<[u8; 32]>>>,
+    /// The Miniserver serial in [`TlsMode::LoxoneCloud`], configured or learned.
+    serial: Arc<Mutex<Option<String>>>,
     connector: TlsConnector,
 }
 
@@ -77,6 +106,7 @@ impl std::fmt::Debug for TlsContext {
         f.debug_struct("TlsContext")
             .field("mode", &self.mode)
             .field("pinned", &self.pinned_spki().is_some())
+            .field("serial", &self.serial())
             .finish()
     }
 }
@@ -89,16 +119,28 @@ impl TlsContext {
             _ => Arc::new(Mutex::new(None)),
         };
 
+        let serial = Arc::new(Mutex::new(match &mode {
+            TlsMode::LoxoneCloud {
+                serial: Some(configured),
+            } => Some(normalize_serial(configured)?),
+            _ => None,
+        }));
+
         let builder = rustls::ClientConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .map_err(|e| Error::Tls(e.to_string()))?;
 
         let config = match &mode {
-            TlsMode::WebPki => {
-                let mut roots = rustls::RootCertStore::empty();
-                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                builder.with_root_certificates(roots).with_no_client_auth()
-            }
+            TlsMode::LoxoneCloud { .. } => builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(LoxoneCloudVerifier::new(
+                    public_roots(),
+                    Arc::clone(&serial),
+                )?))
+                .with_no_client_auth(),
+            TlsMode::WebPki => builder
+                .with_root_certificates(public_roots())
+                .with_no_client_auth(),
             TlsMode::PinOnFirstUse | TlsMode::Pinned { .. } => builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(SpkiPinVerifier {
@@ -118,6 +160,7 @@ impl TlsContext {
         Ok(Self {
             mode,
             pin,
+            serial,
             connector: TlsConnector::from(Arc::new(config)),
         })
     }
@@ -135,6 +178,14 @@ impl TlsContext {
     /// The currently enforced SPKI fingerprint, if any.
     pub fn pinned_spki(&self) -> Option<[u8; 32]> {
         *lock(&self.pin)
+    }
+
+    /// The Miniserver's serial number in [`TlsMode::LoxoneCloud`]: as
+    /// configured, or as learned from its certificate (upper case, no
+    /// separators). `None` before the first TLS connection learned it, and in
+    /// every other mode.
+    pub fn serial(&self) -> Option<String> {
+        lock(&self.serial).clone()
     }
 
     /// Whether a pin still has to be learned from `jdev/sys/getcertificate`.
@@ -170,6 +221,56 @@ impl TlsContext {
             }
         }
     }
+}
+
+/// The Mozilla root store, as bundled by `webpki-roots`.
+fn public_roots() -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots
+}
+
+/// Domain under which Loxone issues each Miniserver its certificate.
+const LOXONE_CLOUD_DOMAIN: &str = "dyndns.loxonecloud.com";
+
+/// A configured serial in canonical form: twelve hex digits, upper case.
+fn normalize_serial(serial: &str) -> Result<String> {
+    let digits: String = serial
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | ' '))
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if digits.len() == 12 && digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(digits)
+    } else {
+        Err(Error::Tls(format!(
+            "Miniserver serial {serial:?} is not twelve hex digits"
+        )))
+    }
+}
+
+/// The serial a certificate names: from a DNS name of the form
+/// `*.{serial}.dyndns.loxonecloud.com` in its subject alternative names.
+fn serial_from_cert(cert_der: &[u8]) -> Option<String> {
+    use x509_cert::ext::pkix::SubjectAltName;
+    use x509_cert::ext::pkix::name::GeneralName;
+
+    let cert = Certificate::from_der(cert_der).ok()?;
+    let (_, san) = cert
+        .tbs_certificate()
+        .get_extension::<SubjectAltName>()
+        .ok()??;
+    san.0.iter().find_map(|name| match name {
+        GeneralName::DnsName(dns) => {
+            let rest = dns.as_str().strip_prefix("*.")?;
+            let (serial, domain) = rest.split_once('.')?;
+            if !domain.eq_ignore_ascii_case(LOXONE_CLOUD_DOMAIN) {
+                return None;
+            }
+            normalize_serial(serial).ok()
+        }
+        _ => None,
+    })
 }
 
 /// SHA-256 over the DER-encoded `SubjectPublicKeyInfo` of a DER certificate.
@@ -308,6 +409,90 @@ impl ServerCertVerifier for SpkiPinVerifier {
     }
 }
 
+/// Backs [`TlsMode::LoxoneCloud`]: WebPKI verification of the chain, with the
+/// name checked against the Miniserver's serial rather than the dialled address.
+#[derive(Debug)]
+struct LoxoneCloudVerifier {
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+    serial: Arc<Mutex<Option<String>>>,
+}
+
+impl LoxoneCloudVerifier {
+    fn new(roots: rustls::RootCertStore, serial: Arc<Mutex<Option<String>>>) -> Result<Self> {
+        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider(),
+        )
+        .build()
+        .map_err(|e| Error::Tls(e.to_string()))?;
+        Ok(Self { inner, serial })
+    }
+}
+
+impl ServerCertVerifier for LoxoneCloudVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let known = lock(&self.serial).clone();
+        let serial = match known.clone() {
+            Some(serial) => serial,
+            None => serial_from_cert(end_entity.as_ref()).ok_or(
+                rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName),
+            )?,
+        };
+        // Any label matches the wildcard; the serial is what has to.
+        let name = ServerName::try_from(format!("miniserver.{serial}.{LOXONE_CLOUD_DOMAIN}"))
+            .map_err(|e| rustls::Error::General(e.to_string()))?;
+        let verified =
+            self.inner
+                .verify_server_cert(end_entity, intermediates, &name, ocsp_response, now)?;
+        if known.is_none() {
+            let mut slot = lock(&self.serial);
+            match slot.as_deref() {
+                None => {
+                    info!(serial = %serial, "learned the Miniserver serial from its certificate");
+                    *slot = Some(serial);
+                }
+                // Another connection learned first; this one has to agree.
+                Some(learned) if learned != serial => {
+                    return Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::NotValidForName,
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 /// Accepts every certificate — backs [`TlsMode::Insecure`].
 #[derive(Debug)]
 struct NoCertVerifier;
@@ -387,9 +572,146 @@ Etr5+6jfwEn7WT6y8WOG
     const LEAF_SPKI_SHA256: &str =
         "4a3650e743d13d5b39bd673a5bdedf5a7f264ba013a9a7eb39151eac2cfdf9b0";
 
+    /// Throwaway test PKI (openssl, valid for a century): a root, and leaves
+    /// for `*.504F94A0B1C2.dyndns.loxonecloud.com`, the same under another
+    /// serial, and `miniserver.example.com`.
+    const TEST_ROOT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBiDCCAS6gAwIBAgIUUN9q0AzyDh4aBmC3q+riAHCfJp8wCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWbG94d2Vic29ja2V0IHRlc3Qgcm9vdDAgFw0yNjEyMjAxMDEw
+NTdaGA8yMTI2MTEyNjEwMTA1N1owITEfMB0GA1UEAwwWbG94d2Vic29ja2V0IHRl
+c3Qgcm9vdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABPrOYYc60+P2vkckFjIu
+j5RKah0ImToU1ri2bav6yZrY6eo+VrJkeaaCOZvDqvcgN0ORpKFkDliGUSvVClqm
+DWCjQjBAMB0GA1UdDgQWBBQ15olILMrYUa7+IEPq28xjAPTCuTAPBgNVHRMBAf8E
+BTADAQH/MA4GA1UdDwEB/wQEAwIBBjAKBggqhkjOPQQDAgNIADBFAiEAkCRukPNW
+DGEpCdg9IeYU+Fo3wH92HH1kutDFsyKsXBUCICiPf/6LhyFq99WO2JESDV9vl4S2
+uZuEl8nkqYByGlvJ
+-----END CERTIFICATE-----
+";
+    const LOXONE_LEAF_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBuzCCAWKgAwIBAgIUesHMahK5DkLGJOBRKWFc7Wo7YNkwCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWbG94d2Vic29ja2V0IHRlc3Qgcm9vdDAgFw0yNjEyMjAxMDEx
+MDJaGA8yMTI2MTEyNjEwMTEwMlowMDEuMCwGA1UEAwwlKi41MDRGOTRBMEIxQzIu
+ZHluZG5zLmxveG9uZWNsb3VkLmNvbTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA
+BFAOYfWIaJNqDQ3Qr+Quiji0V4cqRYjsHEy660+05R1sj5FnTD7P3hE9MjcFz/9Z
+uDGH7pvpCmGYkviMPKuTvuyjZzBlMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQD
+AgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMDAGA1UdEQQpMCeCJSouNTA0Rjk0QTBC
+MUMyLmR5bmRucy5sb3hvbmVjbG91ZC5jb20wCgYIKoZIzj0EAwIDRwAwRAIgNgr6
+dttLAceHYZtjIOB3g/AVsl6JvKH/iT/oGRP/XeICIHmH6SfTJ4804KH+PkQAA6+o
+tUsHw5CWVOonh42aH29s
+-----END CERTIFICATE-----
+";
+    const OTHER_SERIAL_LEAF_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBuzCCAWKgAwIBAgIUesHMahK5DkLGJOBRKWFc7Wo7YNowCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWbG94d2Vic29ja2V0IHRlc3Qgcm9vdDAgFw0yNjEyMjAxMDEx
+MDJaGA8yMTI2MTEyNjEwMTEwMlowMDEuMCwGA1UEAwwlKi41MDRGOTRGRkZGRkYu
+ZHluZG5zLmxveG9uZWNsb3VkLmNvbTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA
+BEZnmYoVPU1wJ1gJQFXkg/Dll7mAnoFc4N19i6DW2+JIC3RSJV1PN+nLHuiRjJLk
+5iwvvwFgGQzaGyncKGD45wajZzBlMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQD
+AgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMDAGA1UdEQQpMCeCJSouNTA0Rjk0RkZG
+RkZGLmR5bmRucy5sb3hvbmVjbG91ZC5jb20wCgYIKoZIzj0EAwIDRwAwRAIgJ1B5
+GSbvk+I6VzD9WNOpV4Gc2zVOhpYl2Hl9DMkvEtACIFbJ753IwYedShwnVVYztvRr
+1ecOsVQD+38wGV0lW/gb
+-----END CERTIFICATE-----
+";
+    const FOREIGN_LEAF_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBnjCCAUSgAwIBAgIUesHMahK5DkLGJOBRKWFc7Wo7YNswCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWbG94d2Vic29ja2V0IHRlc3Qgcm9vdDAgFw0yNjEyMjAxMDEx
+MDJaGA8yMTI2MTEyNjEwMTEwMlowITEfMB0GA1UEAwwWbWluaXNlcnZlci5leGFt
+cGxlLmNvbTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABHrG67QG1i/SFWFvmDmA
+ZnMd7qZlfNEdwqKaSEhHpnFF3JdzOjuRMu8GHea9uR18e9C9GOSrz/lbPuA7PaDi
+7hKjWDBWMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoG
+CCsGAQUFBwMBMCEGA1UdEQQaMBiCFm1pbmlzZXJ2ZXIuZXhhbXBsZS5jb20wCgYI
+KoZIzj0EAwIDSAAwRQIhAPm2qv0tQc1oL7l8VOCGbEcxPsUurS+MbLfVJNJDnxQg
+AiAmtGyUcIqLwQKKvDZDmvBYnvdwiBZ7kpMj73u1AyMc/g==
+-----END CERTIFICATE-----
+";
+
+    fn der(pem: &str) -> CertificateDer<'static> {
+        CertificateDer::from(
+            Certificate::load_pem_chain(pem.as_bytes()).unwrap()[0]
+                .to_der()
+                .unwrap(),
+        )
+    }
+
+    fn verifier(serial: Option<&str>) -> (LoxoneCloudVerifier, Arc<Mutex<Option<String>>>) {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(der(TEST_ROOT_PEM)).unwrap();
+        let slot = Arc::new(Mutex::new(serial.map(|s| normalize_serial(s).unwrap())));
+        (
+            LoxoneCloudVerifier::new(roots, Arc::clone(&slot)).unwrap(),
+            slot,
+        )
+    }
+
+    fn check(v: &LoxoneCloudVerifier, leaf: &str) -> std::result::Result<(), rustls::Error> {
+        let dialled = ServerName::try_from("192.168.1.5").unwrap();
+        // Inside the test certificates' validity.
+        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_900_000_000));
+        v.verify_server_cert(&der(leaf), &[], &dialled, &[], now)
+            .map(|_| ())
+    }
+
     #[test]
-    fn webpki_is_default() {
-        assert_eq!(TlsMode::default(), TlsMode::WebPki);
+    fn loxone_cloud_is_the_default() {
+        assert_eq!(TlsMode::default(), TlsMode::LoxoneCloud { serial: None });
+    }
+
+    #[test]
+    fn a_configured_serial_is_enforced_whatever_address_was_dialled() {
+        let (v, _) = verifier(Some("50:4f:94:a0:b1:c2"));
+        check(&v, LOXONE_LEAF_PEM).expect("the Miniserver's own certificate");
+        assert!(
+            check(&v, OTHER_SERIAL_LEAF_PEM).is_err(),
+            "another Miniserver"
+        );
+        assert!(check(&v, FOREIGN_LEAF_PEM).is_err(), "not a Loxone name");
+    }
+
+    #[test]
+    fn the_serial_is_learned_once_and_then_held() {
+        let (v, slot) = verifier(None);
+        check(&v, LOXONE_LEAF_PEM).expect("learns");
+        assert_eq!(slot.lock().unwrap().as_deref(), Some("504F94A0B1C2"));
+        assert!(check(&v, OTHER_SERIAL_LEAF_PEM).is_err(), "a second serial");
+        check(&v, LOXONE_LEAF_PEM).expect("the learned one again");
+    }
+
+    #[test]
+    fn nothing_is_learned_from_a_certificate_that_fails() {
+        let (v, slot) = verifier(None);
+        assert!(check(&v, FOREIGN_LEAF_PEM).is_err());
+        // Right name, wrong chain: the self-signed test leaf has no path to
+        // the root.
+        assert!(check(&v, LEAF_PEM).is_err());
+        assert_eq!(*slot.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn serials_are_normalized_and_validated() {
+        assert_eq!(
+            normalize_serial("50:4f:94:a0:b1:c2").unwrap(),
+            "504F94A0B1C2"
+        );
+        assert_eq!(normalize_serial("504F94-A0B1C2").unwrap(), "504F94A0B1C2");
+        for bad in ["", "504F94A0B1", "504F94A0B1C2D3", "ZZ4F94A0B1C2"] {
+            assert!(normalize_serial(bad).is_err(), "{bad:?}");
+            assert!(
+                TlsContext::new(TlsMode::LoxoneCloud {
+                    serial: Some(bad.into())
+                })
+                .is_err()
+            );
+        }
+        let ctx = TlsContext::new(TlsMode::LoxoneCloud {
+            serial: Some("504f94a0b1c2".into()),
+        })
+        .unwrap();
+        assert_eq!(ctx.serial().as_deref(), Some("504F94A0B1C2"));
     }
 
     #[test]
@@ -419,6 +741,7 @@ Etr5+6jfwEn7WT6y8WOG
     #[test]
     fn non_pinning_modes_ignore_adopted_spki() {
         let ctx = TlsContext::new(TlsMode::WebPki).unwrap();
+        assert_eq!(ctx.serial(), None);
         assert!(!ctx.needs_pin_bootstrap());
         ctx.adopt_spki([3; 32]).unwrap();
         assert_eq!(ctx.pinned_spki(), None);
