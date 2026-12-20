@@ -165,7 +165,7 @@ impl Writer {
                 Outgoing::Stop => break,
                 Outgoing::Close => {
                     self.stopped.store(true, Ordering::Relaxed);
-                    self.graceful_close().await;
+                    self.graceful_close(&mut out_rx).await;
                     break;
                 }
             }
@@ -363,9 +363,9 @@ impl Writer {
     /// a [`TokenStore`] useful across a graceful restart.
     ///
     /// [`TokenStore`]: crate::TokenStore
-    async fn graceful_close(&mut self) {
+    async fn graceful_close(&mut self, out_rx: &mut mpsc::Receiver<WriterMsg>) {
         if self.cfg.kill_token_on_stop {
-            if let Err(e) = self.kill_token().await {
+            if let Err(e) = self.kill_token(out_rx).await {
                 debug!("killtoken skipped: {e}");
             }
             // Only after killing it: the token is worthless now, so a store
@@ -381,33 +381,71 @@ impl Writer {
         let _ = self.ws.flush().await;
     }
 
-    async fn kill_token(&mut self) -> Result<()> {
+    async fn kill_token(&mut self, out_rx: &mut mpsc::Receiver<WriterMsg>) -> Result<()> {
         let token = self.shared.token();
         if token.is_empty() {
             return Ok(());
         }
         let short = Duration::from_secs(SHUTDOWN_COMMAND_TIMEOUT_SECS);
-        let key_resp = self.request(CMD_GET_KEY.to_string(), short).await?;
+        let key_resp = self.request(CMD_GET_KEY.to_string(), short, out_rx).await?;
         let hash = build_token_hash(&key_resp, &token)?;
-        self.request(cmd_kill_token(&hash, &self.cfg.username), short)
-            .await?;
-        debug!("token killed on the Miniserver");
+        match self
+            .request(cmd_kill_token(&hash, &self.cfg.username), short, out_rx)
+            .await
+        {
+            Ok(_) => debug!("token killed on the Miniserver"),
+            // Killing the token the session itself runs on makes a Gen2
+            // Miniserver drop the socket (close 1000) without answering. The
+            // kill has taken effect by then; waiting for an answer only stalled
+            // `stop()` for the full timeout and logged a bogus failure.
+            Err(Error::Closed(_)) => {
+                debug!("token killed; the Miniserver closed the session, as it does")
+            }
+            Err(e) => return Err(e),
+        }
         Ok(())
     }
 
     /// Send a command and wait for its answer. Only used on the shutdown path,
     /// where the reader is still running and completes the waiter.
-    async fn request(&mut self, cmd: String, wait: Duration) -> Result<Bytes> {
-        let (tx, rx) = oneshot::channel();
+    ///
+    /// Also watches the reader's channel: when the Miniserver ends the session
+    /// instead of answering, the reader stops and the supervisor says so with
+    /// [`WriterMsg::Shutdown`], which ends the wait with [`Error::Closed`].
+    async fn request(
+        &mut self,
+        cmd: String,
+        wait: Duration,
+        out_rx: &mut mpsc::Receiver<WriterMsg>,
+    ) -> Result<Bytes> {
+        let (tx, mut rx) = oneshot::channel();
         let label = cmd_label(&cmd).to_string();
         match self.prepare_command(cmd, Some(tx)) {
             Outgoing::Text(text) => self.write_text(&text).await?,
             _ => return Err(Error::protocol(format!("could not encrypt {label}"))),
         }
-        timeout(wait, rx)
-            .await
-            .map_err(|_| Error::Timeout(label))?
-            .map_err(|_| Error::ChannelClosed)?
+        let deadline = tokio::time::sleep(wait);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                biased;
+                answer = &mut rx => return answer.map_err(|_| Error::ChannelClosed)?,
+                msg = out_rx.recv() => match msg {
+                    Some(WriterMsg::Shutdown) | None => {
+                        return Err(Error::Closed(format!("session ended awaiting {label}")));
+                    }
+                    // Pongs and the close echo are moot now: the close frame
+                    // follows anyway. Commands queued this late get no slot.
+                    Some(WriterMsg::Obligated { .. }) => {}
+                    Some(WriterMsg::Command { resp, .. }) => {
+                        if let Some(resp) = resp {
+                            let _ = resp.send(Err(Error::Closed("client stopping".into())));
+                        }
+                    }
+                },
+                () = &mut deadline => return Err(Error::Timeout(label)),
+            }
+        }
     }
 
     fn finish(&mut self) {
