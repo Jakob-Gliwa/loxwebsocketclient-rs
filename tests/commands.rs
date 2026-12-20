@@ -48,16 +48,29 @@ async fn a_command_gets_its_own_answer_back() {
 }
 
 /// An answer that comes after its command timed out must not go to the next
-/// caller: the queue would stay one off for the rest of the session.
+/// caller: the queue would stay one off for the rest of the session. It is
+/// recognised by its echo and dropped, and the session carries on.
 #[tokio::test]
 async fn a_late_answer_never_reaches_the_next_caller() {
     let fake = FakeMiniserver::start_default().await;
     fake.state.hold_answer_to("jdev/sps/io/slow/");
-    let (handler, mut events) = RecordingHandler::new();
+    timed_out_then_next(&fake).await;
+}
+
+/// A command the Miniserver never answers costs a timeout, not the session.
+#[tokio::test]
+async fn an_answer_that_never_comes_costs_no_reconnect() {
+    let fake = FakeMiniserver::start_default().await;
+    fake.state.drop_answer_to("jdev/sps/io/slow/");
+    timed_out_then_next(&fake).await;
+}
+
+async fn timed_out_then_next(fake: &FakeMiniserver) {
+    let (handler, _events) = RecordingHandler::new();
     let client = common::within(
         20,
         "connect",
-        LoxClient::connect(common::test_config(&fake), handler),
+        LoxClient::connect(common::test_config(fake), handler),
     )
     .await
     .expect("connect");
@@ -67,16 +80,15 @@ async fn a_late_answer_never_reaches_the_next_caller() {
         .expect_err("no answer in time");
     assert!(matches!(err, Error::Timeout(_)), "{err:?}");
 
-    // The session that lost track is replaced before anything else is asked.
-    common::wait_rec(&mut events, 20, |rec| matches!(rec, Rec::Reconnected)).await;
-    let answer = common::within(
-        10,
-        "the next answer",
-        client.send_command("jdev/sps/io/next/1"),
-    )
-    .await
-    .expect("send_command");
-    assert_eq!(ll_value(&answer), "jdev/sps/io/next/1");
+    for n in 1..=3 {
+        let cmd = format!("jdev/sps/io/next/{n}");
+        let answer = common::within(10, "the next answer", client.send_command(&cmd))
+            .await
+            .expect("send_command");
+        assert_eq!(ll_value(&answer), cmd);
+    }
+    assert_eq!(fake.state.session_count(), 1, "the session was rebuilt");
+    assert_eq!(client.metrics().correlation_mismatches, 0);
 
     let _ = common::within(15, "stop", client.stop()).await;
 }

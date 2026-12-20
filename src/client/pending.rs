@@ -43,6 +43,10 @@ pub(crate) struct PendingEntry {
     /// `None` for fire-and-forget commands that still need a queue slot.
     pub resp: Option<oneshot::Sender<Result<Bytes>>>,
     pub deadline: Instant,
+    /// The deadline passed and the caller got its timeout, but the answer may
+    /// still come: the entry stays as a placeholder so that answer cannot be
+    /// taken for the next command's. See [`PendingQueue::resolve`].
+    pub expired: bool,
 }
 
 /// Outcome of matching a type-0 payload against the queue head.
@@ -57,6 +61,20 @@ pub(crate) struct Resolved {
     /// Decoded `LL.control`, populated only when the echo had to be decrypted —
     /// that is, on the mismatch path where the warning needs it.
     pub actual: Option<String>,
+}
+
+/// What a type-0 answer turned out to be.
+#[derive(Debug)]
+pub(crate) enum Resolution {
+    /// The answer to a waiting command.
+    Answer(Resolved),
+    /// The late answer to a command that already timed out; drop it.
+    Late,
+    /// An answer arrived while a timed-out command was still unaccounted for,
+    /// and it cannot be told whether it is that command's late answer or the
+    /// next one's. Answers are matched by order, so the session has lost track
+    /// of them and has to end.
+    Lost,
 }
 
 /// FIFO of outstanding commands.
@@ -78,6 +96,9 @@ pub(crate) struct FileWaiter {
 pub(crate) struct PendingQueue {
     entries: VecDeque<PendingEntry>,
     file: Option<FileWaiter>,
+    /// A file request timed out; its answer may still come and must not be
+    /// taken for a command's.
+    late_file: bool,
     mismatches: u64,
     unsolicited: u64,
     timeouts: u64,
@@ -96,7 +117,11 @@ impl PendingQueue {
     /// because every command shares the same timeout. A file request has its
     /// own, longer timeout and counts too.
     pub fn next_deadline(&self) -> Option<Instant> {
-        let command = self.entries.front().map(|entry| entry.deadline);
+        let command = self
+            .entries
+            .iter()
+            .find(|entry| !entry.expired)
+            .map(|entry| entry.deadline);
         let file = self.file.as_ref().map(|f| f.deadline);
         match (command, file) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -129,6 +154,12 @@ impl PendingQueue {
     /// Take the file waiter, for the answer that just arrived.
     pub fn take_file(&mut self) -> Option<FileWaiter> {
         self.file.take()
+    }
+
+    /// Whether a file-shaped answer with no waiter is the late answer to a
+    /// file request that timed out; true once.
+    pub fn take_late_file(&mut self) -> bool {
+        std::mem::take(&mut self.late_file)
     }
 
     /// Counters mirrored into [`crate::LoxMetrics`]; kept here so the queue can
@@ -168,6 +199,7 @@ impl PendingQueue {
             wire_cmd: wire_cmd.into(),
             resp,
             deadline,
+            expired: false,
         });
     }
 
@@ -184,7 +216,37 @@ impl PendingQueue {
     /// the writer sent. Only a mismatch pays for the percent-decode, Base64
     /// decode, AES round trip and two allocations that recovering the plaintext
     /// costs — which is why `keys` is needed at all.
-    pub fn resolve(&mut self, control: Option<&str>, keys: &SessionKeys) -> Option<Resolved> {
+    ///
+    /// A timed-out command stays at the front as a placeholder until its
+    /// answer can be accounted for. The echo decides, compared exactly (see
+    /// [`echoes`]): an answer that echoes the placeholder is its late answer
+    /// and is dropped, and one that echoes a later command shows the
+    /// placeholder will never be answered. An answer that echoes no waiting
+    /// command, or more than one, leaves it open which command it belongs to:
+    /// [`Resolution::Lost`].
+    pub fn resolve(&mut self, control: Option<&str>, keys: &SessionKeys) -> Option<Resolution> {
+        while self.entries.front().is_some_and(|e| e.expired) {
+            let Some(ctrl) = control else {
+                return Some(Resolution::Lost);
+            };
+            let decoded = decode_control(ctrl, keys);
+            let answers = |entry: &PendingEntry| echoes(ctrl, decoded.as_deref(), entry);
+            let late = self.entries.front().is_some_and(answers);
+            let past = self.entries.iter().skip(1).any(answers);
+            match (late, past) {
+                (true, false) => {
+                    self.entries.pop_front();
+                    return Some(Resolution::Late);
+                }
+                // Answered past it: it never will be.
+                (false, true) => {
+                    self.entries.pop_front();
+                }
+                // Neither, or both, as with the same command sent twice.
+                _ => return Some(Resolution::Lost),
+            }
+        }
+
         let entry = self.entries.pop_front()?;
         let full = entry.wire_cmd.starts_with(CMD_FULL_ENCRYPT);
         let (matched, actual) = match control {
@@ -201,13 +263,13 @@ impl PendingQueue {
                 (ok, decoded)
             }
         };
-        Some(Resolved {
+        Some(Resolution::Answer(Resolved {
             plaintext_cmd: entry.plaintext_cmd,
             resp: entry.resp,
             matched,
             full,
             actual,
-        })
+        }))
     }
 
     /// Record a type-0 answer that had no waiter.
@@ -216,14 +278,17 @@ impl PendingQueue {
     }
 
     /// Fail every entry whose deadline has passed; returns how many.
+    ///
+    /// The entries stay as placeholders for answers that may still come; see
+    /// [`Self::resolve`].
     pub fn expire(&mut self, now: Instant) -> usize {
         let mut expired = 0;
-        while let Some(front) = self.entries.front() {
-            if front.deadline > now {
+        for entry in self.entries.iter_mut().filter(|e| !e.expired) {
+            if entry.deadline > now {
                 break;
             }
-            let entry = self.entries.pop_front().expect("front checked above");
-            if let Some(resp) = entry.resp {
+            entry.expired = true;
+            if let Some(resp) = entry.resp.take() {
                 let _ = resp.send(Err(Error::Timeout(format!(
                     "no response to {}",
                     cmd_label(&entry.plaintext_cmd)
@@ -237,6 +302,7 @@ impl PendingQueue {
                 "no answer for file {}",
                 file.path
             ))));
+            self.late_file = true;
             expired += 1;
         }
         self.timeouts += expired as u64;
@@ -257,6 +323,27 @@ impl PendingQueue {
         }
         drained
     }
+}
+
+/// Whether `control` is exactly the echo of `entry`, not just the same verb.
+///
+/// Seen from a Gen2 Miniserver: an encrypted control command comes back as the
+/// `jdev/sys/enc/…` blob that was sent, unique through its salt, but with its
+/// percent-escapes resolved (`%2F` as `/`); a command it does not know comes
+/// back as the decrypted plaintext, salt removed. `decoded` is `control`
+/// decrypted, where it was an encrypted echo.
+fn echoes(control: &str, decoded: Option<&str>, entry: &PendingEntry) -> bool {
+    let control = canonical(control);
+    let wire = canonical(&entry.wire_cmd);
+    let plain = canonical(&entry.plaintext_cmd);
+    control == wire
+        || unescape(control) == unescape(wire)
+        || control == plain
+        || decoded.is_some_and(|d| canonical(d) == plain)
+}
+
+fn unescape(s: &str) -> std::borrow::Cow<'_, str> {
+    percent_encoding::percent_decode_str(s).decode_utf8_lossy()
 }
 
 /// Compare a wire `LL.control` value against the command we sent.
@@ -448,6 +535,15 @@ mod tests {
         oneshot::channel()
     }
 
+    impl Resolution {
+        fn answer(self) -> Resolved {
+            match self {
+                Resolution::Answer(resolved) => resolved,
+                other => panic!("expected an answer, got {other:?}"),
+            }
+        }
+    }
+
     fn far_future() -> Instant {
         Instant::now() + Duration::from_secs(3600)
     }
@@ -479,14 +575,20 @@ mod tests {
         push_plain(&mut q, "jdev/sps/io/a/on", Some(tx2), far_future());
         assert_eq!(q.len(), 2);
 
-        let first = q.resolve(Some("jdev/sys/getkey"), &no_keys()).unwrap();
+        let first = q
+            .resolve(Some("jdev/sys/getkey"), &no_keys())
+            .unwrap()
+            .answer();
         assert!(first.matched);
         first
             .resp
             .unwrap()
             .send(Ok(Bytes::from_static(b"one")))
             .unwrap();
-        let second = q.resolve(Some("jdev/sps/io/a/on"), &no_keys()).unwrap();
+        let second = q
+            .resolve(Some("jdev/sps/io/a/on"), &no_keys())
+            .unwrap()
+            .answer();
         assert!(second.matched);
         second
             .resp
@@ -509,9 +611,15 @@ mod tests {
         let (tx, _rx) = waiter();
         push_plain(&mut q, "jdev/sys/getkey", Some(tx), far_future());
 
-        let ack = q.resolve(Some("jdev/sps/io/a/on"), &no_keys()).unwrap();
+        let ack = q
+            .resolve(Some("jdev/sps/io/a/on"), &no_keys())
+            .unwrap()
+            .answer();
         assert!(ack.resp.is_none());
-        let answer = q.resolve(Some("jdev/sys/getkey"), &no_keys()).unwrap();
+        let answer = q
+            .resolve(Some("jdev/sys/getkey"), &no_keys())
+            .unwrap()
+            .answer();
         assert!(answer.resp.is_some());
     }
 
@@ -519,7 +627,10 @@ mod tests {
     fn mismatched_control_is_counted_but_still_resolves() {
         let mut q = PendingQueue::new();
         push_plain(&mut q, "jdev/sys/getkey2/admin", None, far_future());
-        let resolved = q.resolve(Some("jdev/sps/io/other/on"), &no_keys()).unwrap();
+        let resolved = q
+            .resolve(Some("jdev/sps/io/other/on"), &no_keys())
+            .unwrap()
+            .answer();
         assert!(!resolved.matched);
         assert_eq!(q.mismatches(), 1);
         assert!(q.is_empty());
@@ -529,7 +640,7 @@ mod tests {
     fn missing_control_does_not_count_as_mismatch() {
         let mut q = PendingQueue::new();
         push_plain(&mut q, "data/LoxAPP3.json", None, far_future());
-        let resolved = q.resolve(None, &no_keys()).unwrap();
+        let resolved = q.resolve(None, &no_keys()).unwrap().answer();
         assert!(resolved.matched);
         assert_eq!(q.mismatches(), 0);
     }
@@ -553,10 +664,139 @@ mod tests {
 
         assert_eq!(q.expire(Instant::now()), 1);
         assert_eq!(q.timeouts(), 1);
-        assert_eq!(q.len(), 1);
+        // The timed-out entry stays as a placeholder for its late answer.
+        assert_eq!(q.len(), 2);
         assert!(matches!(rx.await.unwrap(), Err(Error::Timeout(_))));
         assert_eq!(q.expire(Instant::now()), 0);
         drop(rx2);
+    }
+
+    fn with_placeholder() -> (PendingQueue, oneshot::Receiver<Result<Bytes>>) {
+        let mut q = PendingQueue::new();
+        let past = Instant::now() - Duration::from_secs(1);
+        push_plain(&mut q, "jdev/sps/io/slow/1", None, past);
+        let (tx, rx) = waiter();
+        push_plain(&mut q, "jdev/sps/io/next/1", Some(tx), far_future());
+        assert_eq!(q.expire(Instant::now()), 1);
+        (q, rx)
+    }
+
+    #[test]
+    fn a_late_answer_is_dropped_and_the_next_goes_to_its_caller() {
+        let (mut q, _rx) = with_placeholder();
+        assert!(matches!(
+            q.resolve(Some("jdev/sps/io/slow/1"), &no_keys()),
+            Some(Resolution::Late)
+        ));
+        let next = q
+            .resolve(Some("jdev/sps/io/next/1"), &no_keys())
+            .unwrap()
+            .answer();
+        assert_eq!(next.plaintext_cmd, "jdev/sps/io/next/1");
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn a_placeholder_answered_past_is_given_up() {
+        let (mut q, _rx) = with_placeholder();
+        let next = q
+            .resolve(Some("jdev/sps/io/next/1"), &no_keys())
+            .unwrap()
+            .answer();
+        assert_eq!(next.plaintext_cmd, "jdev/sps/io/next/1");
+        assert!(next.matched);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn an_answer_that_could_be_either_loses_track() {
+        // No echo at all, as with a fenc answer.
+        let (mut q, _rx) = with_placeholder();
+        assert!(matches!(
+            q.resolve(None, &no_keys()),
+            Some(Resolution::Lost)
+        ));
+        // An echo of nothing that is waiting.
+        let (mut q, _rx) = with_placeholder();
+        assert!(matches!(
+            q.resolve(Some("jdev/sys/getkey"), &no_keys()),
+            Some(Resolution::Lost)
+        ));
+    }
+
+    #[test]
+    fn a_late_answer_is_recognised_in_the_shapes_the_miniserver_echoes() {
+        // The decrypted plaintext, `j` dropped, as for an unknown command.
+        let (mut q, _rx) = with_placeholder();
+        assert!(matches!(
+            q.resolve(Some("dev/sps/io/slow/1"), &no_keys()),
+            Some(Resolution::Late)
+        ));
+
+        // The wire blob with its percent-escapes resolved.
+        let mut q = PendingQueue::new();
+        let past = Instant::now() - Duration::from_secs(1);
+        q.push(
+            "jdev/sps/io/slow/1",
+            "jdev/sys/enc/ab%2Fcd%2Bef",
+            None,
+            past,
+        );
+        q.push(
+            "jdev/sps/io/next/1",
+            "jdev/sys/enc/gh%2Fij",
+            None,
+            far_future(),
+        );
+        q.expire(Instant::now());
+        assert!(matches!(
+            q.resolve(Some("jdev/sys/enc/ab/cd+ef"), &no_keys()),
+            Some(Resolution::Late)
+        ));
+        assert!(matches!(
+            q.resolve(Some("jdev/sys/enc/gh/ij"), &no_keys()),
+            Some(Resolution::Answer(_))
+        ));
+    }
+
+    /// The same verb is not enough: the answer to the next control command
+    /// must not be taken for the late answer of one that was never answered.
+    #[test]
+    fn a_placeholder_is_never_matched_by_verb_alone() {
+        let (mut q, _rx) = with_placeholder();
+        let next = q
+            .resolve(Some("dev/sps/io/next/1"), &no_keys())
+            .unwrap()
+            .answer();
+        assert_eq!(next.plaintext_cmd, "jdev/sps/io/next/1");
+    }
+
+    #[test]
+    fn the_same_command_twice_behind_a_placeholder_loses_track() {
+        let mut q = PendingQueue::new();
+        let past = Instant::now() - Duration::from_secs(1);
+        push_plain(&mut q, "jdev/sps/io/a/pulse", None, past);
+        push_plain(&mut q, "jdev/sps/io/a/pulse", None, far_future());
+        q.expire(Instant::now());
+        assert!(matches!(
+            q.resolve(Some("jdev/sps/io/a/pulse"), &no_keys()),
+            Some(Resolution::Lost)
+        ));
+    }
+
+    #[test]
+    fn a_timed_out_file_leaves_a_marker_for_its_late_answer() {
+        let mut q = PendingQueue::new();
+        let (tx, _rx) = waiter();
+        let waiter = FileWaiter {
+            path: "data/LoxAPP3.json".into(),
+            resp: tx,
+            deadline: Instant::now() - Duration::from_secs(1),
+        };
+        q.set_file(waiter).unwrap();
+        assert_eq!(q.expire(Instant::now()), 1);
+        assert!(q.take_late_file());
+        assert!(!q.take_late_file(), "only once");
     }
 
     #[test]
@@ -598,7 +838,7 @@ mod tests {
 
         let mut q = PendingQueue::new();
         q.push("jdev/sys/getkey2/admin", &wire, None, far_future());
-        let resolved = q.resolve(Some(&wire), &no_keys()).unwrap();
+        let resolved = q.resolve(Some(&wire), &no_keys()).unwrap().answer();
 
         assert!(resolved.matched);
         assert!(
@@ -620,7 +860,7 @@ mod tests {
             "jdev/sys/enc/BLOB\0",
         ] {
             q.push("jdev/sys/getkey", "jdev/sys/enc/BLOB", None, far_future());
-            let resolved = q.resolve(Some(echo), &no_keys()).unwrap();
+            let resolved = q.resolve(Some(echo), &no_keys()).unwrap().answer();
             assert!(resolved.matched, "{echo}");
             assert!(resolved.actual.is_none(), "{echo}");
         }
@@ -638,7 +878,7 @@ mod tests {
 
         let mut q = PendingQueue::new();
         q.push("jdev/sys/getkey2/admin", &sent, None, far_future());
-        let resolved = q.resolve(Some(&other), &keys).unwrap();
+        let resolved = q.resolve(Some(&other), &keys).unwrap().answer();
 
         assert!(!resolved.matched);
         assert_eq!(resolved.actual.as_deref(), Some("jdev/sps/io/light/on"));
@@ -660,7 +900,7 @@ mod tests {
 
         let mut q = PendingQueue::new();
         q.push("jdev/sys/getkey", &sent, None, far_future());
-        let resolved = q.resolve(Some(&echoed), &keys).unwrap();
+        let resolved = q.resolve(Some(&echoed), &keys).unwrap().answer();
         assert!(resolved.matched);
         assert_eq!(q.mismatches(), 0);
     }
@@ -700,7 +940,8 @@ mod tests {
         push_plain(&mut q, "jdev/sys/getvisusalt/admin", None, far_future());
         let resolved = q
             .resolve(Some("jdev/sys/getvisusalt/admin"), &no_keys())
-            .unwrap();
+            .unwrap()
+            .answer();
         assert!(resolved.matched);
         assert!(resolved.plaintext_cmd.starts_with("jdev/sys/getvisusalt/"));
     }

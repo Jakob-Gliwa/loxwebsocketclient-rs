@@ -172,9 +172,7 @@ impl Writer {
                 }
             }
 
-            if self.expire_pending() {
-                break;
-            }
+            self.expire_pending();
         }
 
         self.finish();
@@ -327,26 +325,15 @@ impl Writer {
         lock(&self.pending).next_deadline()
     }
 
-    /// Fail the waiters whose deadline passed; true if the session has to go.
-    ///
-    /// Answers are matched to waiters by order alone. Once a waiter is gone,
-    /// its answer, should it still come, would be handed to the next one, and
-    /// every caller after that would get the answer meant for the one before.
-    /// The only safe way on is a new session, as after an unanswered
-    /// keepalive: the supervisor reconnects and authenticates again.
-    fn expire_pending(&self) -> bool {
+    fn expire_pending(&self) {
         let expired = lock(&self.pending).expire(Instant::now());
         if expired > 0 {
             self.shared
                 .metrics
                 .command_timeouts
                 .fetch_add(expired as u64, Ordering::Relaxed);
-            warn!(
-                "{expired} command(s) timed out without a response; dropping the session so no \
-                 late answer reaches the wrong caller"
-            );
+            warn!("{expired} command(s) timed out without a response");
         }
-        expired > 0
     }
 
     async fn write_text(&mut self, text: &str) -> Result<()> {
