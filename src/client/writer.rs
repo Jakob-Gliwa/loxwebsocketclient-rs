@@ -242,6 +242,7 @@ impl Writer {
                     .metrics
                     .commands_sent
                     .fetch_add(1, Ordering::Relaxed);
+                let value = encode_control_value(&value);
                 self.prepare_command(format!("jdev/sps/io/{uuid}/{value}"), None)
             }
             IoCommand::VisuControl {
@@ -459,5 +460,45 @@ impl Writer {
         if let Some(abort) = self.abort_reader.take() {
             let _ = abort.send(());
         }
+    }
+}
+
+/// Characters a control value cannot carry literally.
+///
+/// `/` stays: it separates a command from its arguments (`manualPosition/50`),
+/// and so do `(`, `)` and `,` in values such as `hsv(10,20,30)`. `%` stays
+/// too, so values the caller has already URL-encoded keep working. What goes
+/// is what would change the command's shape or not survive the wire: control
+/// characters, space, `"`, `#`, `?` and everything outside ASCII.
+const CONTROL_VALUE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'?');
+
+/// A control value made safe for `jdev/sps/io/{uuid}/{value}`.
+pub(crate) fn encode_control_value(value: &str) -> std::borrow::Cow<'_, str> {
+    percent_encoding::utf8_percent_encode(value, CONTROL_VALUE).into()
+}
+
+#[cfg(test)]
+mod value_tests {
+    #[test]
+    fn control_values_keep_their_shape() {
+        for plain in [
+            "On",
+            "Pulse",
+            "manualPosition/50",
+            "hsv(10,20,30)",
+            "21.5",
+            "pre%20encoded",
+        ] {
+            assert_eq!(super::encode_control_value(plain), plain);
+        }
+        assert_eq!(
+            super::encode_control_value("Hello World?"),
+            "Hello%20World%3F"
+        );
+        assert_eq!(super::encode_control_value("Küche #1"), "K%C3%BCche%20%231");
     }
 }

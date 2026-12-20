@@ -522,6 +522,17 @@ impl Session {
             code: code.clone(),
         }));
 
+        let login = cmd.starts_with("jdev/sys/getjwt/") || cmd.starts_with("authwithtoken/");
+        if login
+            && code != "200"
+            && let Some((_, Some(reason))) = self.state.login_refusal()
+        {
+            let body = format!(
+                r#"{{"LL":{{"control":"{}","value":"","Code":"401","reason":"{reason}"}}}}"#,
+                cmd_label(&cmd)
+            );
+            return text_message(body.as_bytes());
+        }
         if cmd.starts_with("jdev/sys/killtoken/")
             && code == "200"
             && self.state.cfg.close_on_killtoken
@@ -613,6 +624,12 @@ impl Session {
             );
         }
         if let Some(rest) = cmd.strip_prefix("jdev/sys/getjwt/") {
+            if let Some((code, _)) = self.state.login_refusal() {
+                return (
+                    r#"{"otp":{"mail":"sent","length":6}}"#.into(),
+                    code.to_string(),
+                );
+            }
             let parts: Vec<&str> = rest.split('/').collect();
             if parts.len() < 5 {
                 return (json_string(""), "400".into());
@@ -635,6 +652,9 @@ impl Session {
             // window between the two commands.
             if let Some(code) = self.state.authwithtoken_refusal() {
                 return (json_string(""), code);
+            }
+            if let Some((_, Some(_))) = self.state.login_refusal() {
+                return (json_string(""), "401".into());
             }
             return match self.check_token_hash(rest) {
                 Ok(()) => (

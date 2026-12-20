@@ -221,6 +221,14 @@ pub async fn run_supervisor<H: LoxHandler>(
                     .reconnect_failures
                     .fetch_add(1, Ordering::Relaxed);
 
+                // A close during the handshake carries the same verdict on the
+                // token as one on a running session.
+                if let Error::ClosedByMiniserver { code } = &e
+                    && !token_survives_close(*code)
+                {
+                    debug!("close code invalidates the token, discarding it");
+                    ctx.shared.clear_token();
+                }
                 if e.is_terminal() {
                     error!("aborting, reconnecting cannot change this: {e}");
                     finish(&ctx.shared, &mut handler, &mut ready, Some(e));

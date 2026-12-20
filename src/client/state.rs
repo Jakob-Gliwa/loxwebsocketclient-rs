@@ -67,6 +67,11 @@ impl SharedState {
     /// either order. [`TokenStore`] documents the resulting duty to be quick.
     pub fn set_token(&self, token: LxToken) {
         let mut current = lock(&self.token);
+        if token.unsecure_pass == Some(true) && current.unsecure_pass != Some(true) {
+            tracing::warn!(
+                "the Miniserver reports a weak password for this user; change it in user management"
+            );
+        }
         *current = token;
         if let Some(persist) = &self.persist {
             persist.store.save(&persist.binding, &current);
@@ -105,6 +110,11 @@ impl SharedState {
         );
         // Deliberately not through `set_token`: this is where it came from.
         *lock(&self.token) = token;
+    }
+
+    /// The current token's metadata, or `None` when there is none.
+    pub fn token_info(&self) -> Option<crate::auth::TokenInfo> {
+        crate::auth::TokenInfo::of(&lock(&self.token))
     }
 
     /// `validUntil` of the current token, or `None` when there is none.

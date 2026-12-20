@@ -15,6 +15,10 @@ pub struct LxToken {
     pub token: String,
     pub valid_until: i64,
     pub hash_alg: HashAlg,
+    /// `tokenRights`: one bit per permission granted with the token.
+    pub rights: Option<u32>,
+    /// `unsecurePass`: the Miniserver considers the user's password weak.
+    pub unsecure_pass: Option<bool>,
 }
 
 impl std::fmt::Debug for LxToken {
@@ -23,7 +27,45 @@ impl std::fmt::Debug for LxToken {
             .field("token", &Redacted(self.token.len()))
             .field("valid_until", &self.valid_until)
             .field("hash_alg", &self.hash_alg)
+            .field("rights", &self.rights)
+            .field("unsecure_pass", &self.unsecure_pass)
             .finish()
+    }
+}
+
+/// What the Miniserver said about the session's token, without the token.
+///
+/// Returned by [`LoxClient::token_info`](crate::LoxClient::token_info).
+/// `rights` and `unsecure_pass` are `None` until an answer has carried them;
+/// a token restored from a [`TokenStore`](crate::TokenStore) gets them with
+/// the first `authwithtoken`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TokenInfo {
+    /// End of the token's life, in seconds since 2009-01-01 UTC as the
+    /// Miniserver sends it.
+    pub valid_until: i64,
+    /// The same moment as wall-clock time.
+    pub expires_at: SystemTime,
+    /// `tokenRights`: one bit per permission granted with the token.
+    pub rights: Option<u32>,
+    /// `unsecurePass`: the Miniserver considers the user's password weak. The
+    /// protocol document asks clients to warn prominently and have it changed.
+    pub unsecure_pass: Option<bool>,
+}
+
+impl TokenInfo {
+    pub(crate) fn of(token: &LxToken) -> Option<Self> {
+        if token.is_empty() {
+            return None;
+        }
+        let unix = (LOXONE_EPOCH + token.valid_until).max(0) as u64;
+        Some(Self {
+            valid_until: token.valid_until,
+            expires_at: UNIX_EPOCH + std::time::Duration::from_secs(unix),
+            rights: token.rights,
+            unsecure_pass: token.unsecure_pass,
+        })
     }
 }
 
@@ -46,6 +88,8 @@ impl LxToken {
             token: token.into(),
             valid_until,
             hash_alg,
+            rights: None,
+            unsecure_pass: None,
         }
     }
 
@@ -66,12 +110,28 @@ impl LxToken {
     pub fn clear(&mut self) {
         self.token.clear();
         self.valid_until = 0;
+        self.rights = None;
+        self.unsecure_pass = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_info_carries_no_token() {
+        assert!(TokenInfo::of(&LxToken::default()).is_none());
+        let mut t = LxToken::new("secret", 0, HashAlg::Sha256);
+        t.rights = Some(4);
+        let info = TokenInfo::of(&t).unwrap();
+        assert_eq!(
+            info.expires_at,
+            UNIX_EPOCH + std::time::Duration::from_secs(LOXONE_EPOCH as u64)
+        );
+        assert_eq!(info.rights, Some(4));
+        assert!(!format!("{info:?}").contains("secret"));
+    }
 
     #[test]
     fn epoch_constant() {
