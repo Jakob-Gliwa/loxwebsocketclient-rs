@@ -6,7 +6,9 @@
 //!   cargo run --example listen --release
 //! ```
 
-use loxwebsocket::{ClientEvent, ConnectConfig, LoxClient, LoxHandler, LoxoneUuid, TlsMode};
+use loxwebsocket::{
+    ClientEvent, ConnectConfig, LoxClient, LoxHandler, LoxoneCloudOptions, LoxoneUuid, TlsMode,
+};
 use std::env;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing_subscriber::EnvFilter;
@@ -58,9 +60,13 @@ async fn main() -> loxwebsocket::Result<()> {
     // A Miniserver without TLS (Generation 1) is reached over http://.
     cfg.allow_plaintext = url.starts_with("http://");
     cfg.tls = match env::var("LOX_TLS").as_deref() {
-        Ok("cloud") | Err(_) => TlsMode::LoxoneCloud {
-            serial: env::var("LOX_SERIAL").ok(),
-        },
+        Ok("cloud") | Err(_) => {
+            let mut options = LoxoneCloudOptions::default();
+            if let Ok(serial) = env::var("LOX_SERIAL") {
+                options = options.with_serial(serial);
+            }
+            TlsMode::LoxoneCloud(options)
+        }
         Ok("webpki") => TlsMode::WebPki,
         Ok("tofu") => TlsMode::PinOnFirstUse,
         Ok("insecure") => TlsMode::Insecure,

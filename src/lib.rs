@@ -46,8 +46,8 @@ pub mod uuid;
 pub use auth::{FileTokenStore, LOXONE_EPOCH, LxToken, TokenInfo, TokenPermission, TokenStore};
 pub use client::{
     ApiInfo, CONTROL_KEY_SCAN_LIMIT, CONTROL_VALUE_LIMIT, ChannelHandler, ClientEvent,
-    ConnectConfig, HttpClient, LoxClient, LoxHandler, OwnedEvent, TlsContext, TlsMode,
-    extract_ll_control,
+    ConnectConfig, ExpiredCertificates, HttpClient, LoxClient, LoxHandler, LoxoneCloudOptions,
+    OwnedEvent, TlsContext, TlsMode, extract_ll_control,
 };
 pub use collect::{
     LoxBuildHasher, LoxHasher, UuidMap, UuidStrMap, collect_texts, collect_texts_by_name,
