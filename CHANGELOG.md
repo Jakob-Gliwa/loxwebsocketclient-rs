@@ -49,12 +49,18 @@ file was introduced.
   an error, and redirects are not followed.
 - `LoxClient::http` hands out the connection's `HttpClient`, sharing its
   `TlsContext` and certificate pin.
+- `HttpClient::get_key` fetches a one-time `jdev/sys/getkey` key, and the
+  constants `STRUCTURE_FILE` and `CMD_STRUCTURE_VERSION` name the structure
+  file and its version command.
 - Every answer the client fetches itself is now capped at `MAX_LL_BYTES`
   (1 MiB); before, a response was read into memory whatever its size.
 
 ### Changed
 
 - MSRV raised from 1.99 to 1.100, the current stable release.
+- `crypto::rsa_key::import_public_key` returns `rsa::PublicKey` from `rsa`
+  0.10, formerly `RsaPublicKey` from 0.9. Code that names the type needs `rsa`
+  0.10 too.
 - The `tokio` dependency no longer enables `rt-multi-thread` and `signal`; the
   library only needs `rt`. Applications that used `#[tokio::main]` or
   `tokio::signal` through this crate's features must enable them on their own
