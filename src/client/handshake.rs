@@ -5,12 +5,13 @@
 //! writer task yet, which is why request/response here is a plain
 //! send-then-read rather than a correlated queue.
 
+use crate::auth::flow::RIGHT_CONFIG;
 use crate::auth::token::Rights;
 use crate::auth::{
     CMD_ENABLE_UPDATES, CMD_GET_KEY, CMD_KEY_EXCHANGE, LxToken, REASON_PWD_CHANGE_REQUIRED,
     apply_valid_until, build_acquire_token_cmd, build_token_hash, cmd_auth_with_token, cmd_getkey2,
-    ll_status_error, ll_status_invalidates_token, needs_full_encryption, parse_json,
-    parse_token_response, payload_ll_reason, payload_ll_status, require_ll_ok,
+    cmd_kill_token, ll_status_error, ll_status_invalidates_token, needs_full_encryption,
+    parse_json, parse_token_response, payload_ll_reason, payload_ll_status, require_ll_ok,
     token_request_refusal,
 };
 use crate::client::ConnectConfig;
@@ -95,6 +96,12 @@ impl<H: LoxHandler> Handshake<'_, H> {
                 return Ok(());
             }
             match self.reuse_token(&existing).await? {
+                // The user lost the rights since. A new token settles whether
+                // that is final, where the old one would only keep failing.
+                Some(token) if self.lacks_admin_access(&token) => {
+                    warn!("the token no longer has the Config right, acquiring a new one");
+                    shared.clear_token();
+                }
                 Some(token) => {
                     shared.set_token(token);
                     debug!("authenticated with the existing token");
@@ -168,14 +175,14 @@ impl<H: LoxHandler> Handshake<'_, H> {
             &getkey2,
             &self.cfg.username,
             &self.cfg.password,
-            self.cfg.token_permission,
+            self.cfg.requested_rights(),
             &self.cfg.effective_client_uuid(),
             &self.cfg.client_info,
         )
         .map_err(|e| e.in_step("getkey2"))?;
         debug!(
             alg = alg.as_str(),
-            permission = %self.cfg.token_permission,
+            rights = %Rights(Some(self.cfg.requested_rights())),
             command = cmd_label(&cmd),
             "requesting token"
         );
@@ -195,7 +202,29 @@ impl<H: LoxHandler> Handshake<'_, H> {
             expires_in_secs = token.seconds_to_expire(),
             "token acquired"
         );
+        if self.lacks_admin_access(&token) {
+            if let Err(e) = self.kill_token(&token).await {
+                debug!("unused token not confirmed as killed: {e}");
+            }
+            return Err(Error::AdminAccessDenied);
+        }
         Ok(token)
+    }
+
+    /// Whether the token falls short of [`ConnectConfig::admin_access`]. A
+    /// Miniserver that reports no rights gets the benefit of the doubt.
+    fn lacks_admin_access(&self, token: &LxToken) -> bool {
+        self.cfg.admin_access && token.rights.is_some_and(|r| r & RIGHT_CONFIG == 0)
+    }
+
+    /// Invalidate a token this session is not going to use; it would stay
+    /// valid for weeks. The Miniserver may close the connection in answer.
+    async fn kill_token(&mut self, token: &LxToken) -> Result<()> {
+        let key_resp = self.request(CMD_GET_KEY).await?;
+        let hash = build_token_hash(&key_resp, token)?;
+        self.request(&cmd_kill_token(&hash, &self.cfg.username))
+            .await
+            .map(drop)
     }
 
     /// Encrypted request/response with the configured command timeout.

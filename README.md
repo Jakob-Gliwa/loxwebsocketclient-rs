@@ -106,7 +106,7 @@ The connect handshake never sends the password in the clear: `jdev/sys/getPublic
 |---|---|---|
 | `structure_version()` | `lastModified` stamp of the structure file | encrypted command on the WebSocket |
 | `structure_file()` | `data/LoxAPP3.json` | plaintext file request on the authenticated WebSocket |
-| `config_xml()` *(feature `config`)* | the deployed project as XML, unpacked from its LoxCC container | HTTP `dev/fslist` + `dev/fsget` with a one-time token hash |
+| `config_xml()` *(feature `config`)* | the deployed project as XML, unpacked from its LoxCC container | HTTP `dev/fslist` + `dev/fsget` with a one-time token hash; set `admin_access` |
 | `fetch_file(path)` | any other file, raw | as `structure_file()` |
 | `get_with_token(path, …)` | any HTTP endpoint the WebSocket does not serve | HTTP with a one-time token hash |
 
@@ -137,6 +137,19 @@ Tokens are held in memory and never exposed through a getter; `LoxClient::token_
 | `drop()` without `stop()` | Same graceful shutdown, but nothing waits for it to finish |
 
 `ConnectConfig::token_permission` picks the lifespan class: `TokenPermission::Web` (ID 2; 12 hours on firmware 17) or `TokenPermission::App` (ID 4, weeks, the default). A running session refreshes its token a day before it expires, or halfway through its remaining life when that is shorter — a Web token after 6 hours. `LoxClient::check_token()` asks the Miniserver whether the current token is still valid without revealing it.
+
+### Admin access
+
+By default the token carries only what the App or Web permission brings, which covers controls, status updates and the structure file. An application that downloads the configuration (`config_xml()`) should ask for more:
+
+```rust,ignore
+let cfg = ConnectConfig {
+    admin_access: true,
+    ..ConnectConfig::new("192.168.1.5", "user", "password")
+};
+```
+
+The one token of the session then also carries the right to Loxone Config, to which the Miniserver adds Admin and the system-level web services. Firmware 17.3.12.11 serves the configuration to no other token (17.3.11.12 still did). This takes a Miniserver user with admin rights; without the Config right `connect()` fails with `Error::AdminAccessDenied`, and a user who loses it later stops the client with the same error. Leave it off when you do not need it. If a request is refused for want of the right, its 403 error names the option.
 
 ### Client identity
 
@@ -194,7 +207,7 @@ Values go out as `jdev/sps/io/{uuid}/{value}`. Characters that would change the 
 
 Unless both `receive_updates` and `local_only` are off, each connect attempt is preflighted against `jdev/cfg/apiKey` and `jdev/cfg/api` (both are needed: `hasEventSlots` only appears on the latter, and some firmwares return `LL.value` as a single-quoted string). `hasEventSlots == false` becomes `Error::NoEventSlots` and earns the long backoff, `local == false` under `local_only` becomes `Error::NotLocal` and stops the client outright. An HTTP probe that simply fails is not treated as a verdict — the WebSocket attempt still runs.
 
-Some conditions end the client rather than starting a retry loop, because only a person can lift them: `Error::NotLocal`; `Error::UserDisabled` from either `LL` 423 or close code 4006; `Error::PasswordChangeRequired` (401 with reason `pwdChangeRequired`); and `Error::MfaRequired` (460–467: the user has Multi-Factor Authentication on, and this client cannot enter login codes). They report `ClientEvent::Closed`; anything else reconnects.
+Some conditions end the client rather than starting a retry loop, because only a person can lift them: `Error::NotLocal`; `Error::UserDisabled` from either `LL` 423 or close code 4006; `Error::PasswordChangeRequired` (401 with reason `pwdChangeRequired`); `Error::AdminAccessDenied` (`admin_access` is on and the user has no right to Loxone Config); and `Error::MfaRequired` (460–467: the user has Multi-Factor Authentication on, and this client cannot enter login codes). They report `ClientEvent::Closed`; anything else reconnects.
 
 A rejected user name or password (`getjwt` answering 401, or 403 for a locked user) is `Error::CredentialsRejected`. On the first connect it fails `connect()`; after a session has run it is retried at `long_backoff_secs` only, since a login retried every few seconds is how a user gets locked out. A close frame during the handshake surfaces as `Error::ClosedByMiniserver` with its code, and gets the same treatment as on a running session. `Error::is_terminal()` and `Error::needs_long_backoff()` expose that classification.
 

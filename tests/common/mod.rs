@@ -46,7 +46,7 @@ use loxwebsocket::{
 };
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -446,6 +446,9 @@ pub struct FakeState {
     checktoken_refusal: AtomicU16,
     answer_keepalive: AtomicBool,
     tokens_issued: AtomicU64,
+    /// `tokenRights` of the issued token.
+    token_rights: AtomicU32,
+    user_is_admin: AtomicBool,
     /// One-time keys handed out by `GET /jdev/sys/getkey`; each accepts one
     /// `autht` hash and is gone after.
     http_keys: Mutex<Vec<String>>,
@@ -493,6 +496,8 @@ impl FakeState {
             checktoken_refusal: AtomicU16::new(0),
             answer_keepalive: keepalive,
             tokens_issued: AtomicU64::new(0),
+            token_rights: AtomicU32::new(4),
+            user_is_admin: AtomicBool::new(true),
             http_keys: Mutex::new(Vec::new()),
             prog_file: Mutex::new(None),
             listing_override: Mutex::new(None),
@@ -716,6 +721,31 @@ impl FakeState {
         let token = format!("eyJhbGciOiJIUzI1NiJ9.fake-token-{n}.signature");
         *self.token.lock().expect("token lock") = Some(token.clone());
         token
+    }
+
+    /// Whether the user has the Config right to put into a token. Without it
+    /// the fake issues the token all the same, short of that right.
+    pub fn set_user_is_admin(&self, admin: bool) {
+        self.user_is_admin.store(admin, Ordering::Relaxed);
+    }
+
+    /// Record the rights a `getjwt` asked for as those of the token.
+    pub(crate) fn request_rights(&self, requested: u32) {
+        self.token_rights.store(requested, Ordering::Relaxed);
+    }
+
+    pub(crate) fn granted_rights(&self) -> u32 {
+        const CONFIG: u32 = 0x8;
+        const ADMIN_SYSWS: u32 = 0x101;
+        let rights = self.token_rights.load(Ordering::Relaxed);
+        if rights & CONFIG == 0 {
+            rights
+        } else if self.user_is_admin.load(Ordering::Relaxed) {
+            // Added unasked, as firmware 17.3 does.
+            rights | ADMIN_SYSWS
+        } else {
+            rights & !CONFIG
+        }
     }
 
     pub(crate) fn current_token(&self) -> Option<String> {

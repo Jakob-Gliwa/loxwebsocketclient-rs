@@ -679,11 +679,16 @@ impl Session {
             if parts[0] != expected || parts[1] != TEST_USER {
                 return (json_string(""), "401".into());
             }
+            let Ok(requested) = parts[2].parse() else {
+                return (json_string(""), "400".into());
+            };
+            self.state.request_rights(requested);
             let token = self.state.issue_token();
             return (
                 format!(
                     r#"{{"token":"{token}","key":"{}","validUntil":{valid_until},"tokenRights":{},"unsecurePass":false}}"#,
-                    self.getkey_hex, parts[2]
+                    self.getkey_hex,
+                    self.state.granted_rights()
                 ),
                 "200".into(),
             );
@@ -700,7 +705,8 @@ impl Session {
             return match self.check_token_hash(rest) {
                 Ok(()) => (
                     format!(
-                        r#"{{"validUntil":{valid_until},"tokenRights":4,"unsecurePass":false}}"#
+                        r#"{{"validUntil":{valid_until},"tokenRights":{},"unsecurePass":false}}"#,
+                        self.state.granted_rights()
                     ),
                     "200".into(),
                 ),

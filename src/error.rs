@@ -65,7 +65,7 @@ pub enum Error {
     /// or 403 for a user locked after failed logins). After a session has run,
     /// the client keeps retrying, but only at the long backoff: retrying every
     /// few seconds is what gets a user locked out.
-    #[error("the Miniserver rejected the user name or password (LL status {code})")]
+    #[error("the Miniserver rejected the user name or password (LL status {code}{})", login_hint(*code))]
     CredentialsRejected { code: u16 },
 
     /// The password is right, but user management requires it to be changed
@@ -73,6 +73,16 @@ pub enum Error {
     /// firmware 17.3). Only a person can do that, so the client stops.
     #[error("the Miniserver requires a password change for this user before it logs in")]
     PasswordChangeRequired,
+
+    /// [`ConnectConfig::admin_access`] is on, but the Miniserver issued a token
+    /// without the Config right, which the user then does not have. Only a
+    /// person can change that, so the client stops.
+    ///
+    /// [`ConnectConfig::admin_access`]: crate::ConnectConfig::admin_access
+    #[error(
+        "admin access was requested, but this Miniserver user has no right to Loxone Config; give the user admin rights, log in as another user, or turn admin access off"
+    )]
+    AdminAccessDenied,
 
     /// The user has Multi-Factor Authentication switched on (since firmware
     /// 17.2): a token needs a login code from email (460–466), or a
@@ -194,6 +204,7 @@ impl Error {
                 | Self::UserDisabled
                 | Self::HandlerPanic
                 | Self::PasswordChangeRequired
+                | Self::AdminAccessDenied
                 | Self::MfaRequired { .. }
         ) || matches!(self, Self::ClosedByMiniserver { code: Some(4006) })
     }
@@ -232,6 +243,13 @@ impl Error {
     }
 }
 
+fn login_hint(code: u16) -> &'static str {
+    match code {
+        403 => " — the user is locked after failed logins, or may not have the rights asked for",
+        _ => "",
+    }
+}
+
 fn mfa_hint(code: u16) -> &'static str {
     match code {
         460 => " — a login code was sent by email",
@@ -255,6 +273,7 @@ mod tests {
         let rejected = Error::CredentialsRejected { code: 401 };
         assert!(rejected.needs_long_backoff() && !rejected.is_terminal());
         assert!(Error::PasswordChangeRequired.is_terminal());
+        assert!(Error::AdminAccessDenied.is_terminal());
         assert!(Error::MfaRequired { code: 460 }.is_terminal());
         assert!(
             Error::MfaRequired { code: 460 }

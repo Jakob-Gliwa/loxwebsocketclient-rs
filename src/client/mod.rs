@@ -29,7 +29,7 @@ pub use pending::{CONTROL_KEY_SCAN_LIMIT, CONTROL_VALUE_LIMIT, extract_ll_contro
 pub use reconnect::describe_close_code;
 pub use tls::{ExpiredCertificates, LoxoneCloudOptions, TlsContext, TlsMode};
 
-use crate::auth::flow::CMD_GET_KEY;
+use crate::auth::flow::{CMD_GET_KEY, RIGHT_CONFIG};
 use crate::auth::store::token_binding;
 use crate::auth::token::{Redacted, Rights};
 use crate::auth::{
@@ -110,6 +110,18 @@ pub struct ConnectConfig {
     pub client_info: String,
     /// Lifespan class of the acquired token; [`TokenPermission::App`] by default.
     pub token_permission: TokenPermission,
+    /// Ask for a token with the right to Loxone Config. `false` by default.
+    ///
+    /// Turn it on for what administers the Miniserver rather than uses it,
+    /// chiefly [`LoxClient::config_xml`]; controls, status updates and the
+    /// structure file do not need it. It takes a user with admin rights:
+    /// without them the login fails with [`Error::AdminAccessDenied`], rather
+    /// than a request much later.
+    ///
+    /// The Miniserver adds the Admin and system-level web service rights to
+    /// such a token, and it keeps them for as long as it lives. That is worth
+    /// knowing before putting it into a [`token_store`](Self::token_store).
+    pub admin_access: bool,
     pub keepalive_secs: u64,
     pub connect_delay_secs: u64,
     /// Delay after a close code that will not clear within seconds (no free
@@ -166,6 +178,7 @@ impl std::fmt::Debug for ConnectConfig {
             .field("client_uuid", &self.client_uuid)
             .field("client_info", &self.client_info)
             .field("token_permission", &self.token_permission)
+            .field("admin_access", &self.admin_access)
             .field("keepalive_secs", &self.keepalive_secs)
             .field("connect_delay_secs", &self.connect_delay_secs)
             .field("long_backoff_secs", &self.long_backoff_secs)
@@ -200,6 +213,7 @@ impl ConnectConfig {
             client_uuid: None,
             client_info: DEFAULT_CLIENT_INFO.to_string(),
             token_permission: TokenPermission::default(),
+            admin_access: false,
             keepalive_secs: KEEP_ALIVE_PERIOD_SECS,
             connect_delay_secs: CONNECT_DELAY_SECS,
             long_backoff_secs: LONG_BACKOFF_SECS,
@@ -223,6 +237,25 @@ impl ConnectConfig {
                 crate::auth::derive_client_uuid(&self.loxone_url, &self.username, &self.client_info)
             }
         }
+    }
+
+    /// The permission bits to ask for with `getjwt`.
+    pub(crate) fn requested_rights(&self) -> u32 {
+        let admin = if self.admin_access { RIGHT_CONFIG } else { 0 };
+        self.token_permission.id() | admin
+    }
+
+    /// Identity a stored token belongs to.
+    ///
+    /// Admin access is part of it, so that switching it on does not come back
+    /// with a token that lacks the rights, nor switching it off with one that
+    /// still has them.
+    fn token_store_binding(&self) -> String {
+        let mut client = self.effective_client_uuid();
+        if self.admin_access {
+            client.push_str("+admin");
+        }
+        token_binding(&self.loxone_url, &self.username, &client)
     }
 
     /// Keep the token in `store`, so a restart can re-use it.
@@ -271,9 +304,8 @@ impl<H: LoxHandler> LoxClient<H> {
     pub async fn connect(cfg: ConnectConfig, handler: H) -> Result<Self> {
         let shared = match &cfg.token_store {
             Some(store) => {
-                let binding =
-                    token_binding(&cfg.loxone_url, &cfg.username, &cfg.effective_client_uuid());
-                let shared = SharedState::with_token_store(Arc::clone(store), binding);
+                let shared =
+                    SharedState::with_token_store(Arc::clone(store), cfg.token_store_binding());
                 // Before the handshake, so it can authenticate with whatever an
                 // earlier run left behind instead of acquiring a new token.
                 shared.restore_token();
@@ -455,7 +487,8 @@ impl<H: LoxHandler> LoxClient<H> {
     /// an [`Error::HttpStatus`] carrying the LL code.
     ///
     /// On a 401 or 403 the message also names the token's rights and the
-    /// firmware, because whether an endpoint accepts a token depends on both.
+    /// firmware, because whether an endpoint accepts a token depends on both;
+    /// see [`ConnectConfig::admin_access`] for a token with more rights.
     /// Asking for the firmware takes one more unauthenticated request.
     pub async fn get_with_token(
         &self,
@@ -498,10 +531,16 @@ impl<H: LoxHandler> LoxClient<H> {
                         None
                     }
                 };
+                let no_config = token.rights.is_some_and(|r| r & RIGHT_CONFIG == 0);
+                let hint = if status == 403 && no_config {
+                    " — this may need the Config right, which admin_access asks for"
+                } else {
+                    ""
+                };
                 Err(Error::HttpStatus {
                     status,
                     message: format!(
-                        "{message} [token rights: {}; firmware: {}]",
+                        "{message} [token rights: {}; firmware: {}]{hint}",
                         Rights(token.rights),
                         firmware.as_deref().unwrap_or("unknown")
                     ),
@@ -518,6 +557,10 @@ impl<H: LoxHandler> LoxClient<H> {
     /// file, fetches it with [`Self::get_with_token`] and unwraps the LoxCC
     /// container (bare, or inside the deployment zip). Returns the XML bytes
     /// unparsed: what to read out of it is the application's business.
+    ///
+    /// Set [`ConnectConfig::admin_access`] for this: firmware 17.3.12.11
+    /// answers 403 to a token without the Config right, where 17.3.11.12 still
+    /// took any.
     #[cfg(feature = "config")]
     pub async fn config_xml(&self) -> Result<Vec<u8>> {
         let listing = self

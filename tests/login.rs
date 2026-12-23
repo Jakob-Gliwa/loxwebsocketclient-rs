@@ -211,3 +211,75 @@ async fn getjwt_carries_a_derived_uuid_and_the_encoded_client_info() {
 
     client.stop().await.expect("stop");
 }
+
+/// One token carries the admin rights and everything else.
+#[tokio::test]
+async fn admin_access_asks_for_the_rights_in_one_token() {
+    let fake = FakeMiniserver::start_default().await;
+    let (handler, _events) = RecordingHandler::new();
+    let mut cfg = common::test_config(&fake);
+    cfg.admin_access = true;
+    let client = common::within(20, "connect", LoxClient::connect(cfg, handler))
+        .await
+        .expect("connect");
+
+    // App | Config, and the Admin | SysWS that come with it.
+    assert_eq!(client.token_info().and_then(|t| t.rights), Some(0x10d));
+    assert_eq!(fake.state.count("jdev/sys/getjwt"), 1);
+    client.stop().await.expect("stop");
+}
+
+/// The failure belongs at the login, with its reason, and not at a download
+/// much later. The token the Miniserver issued anyway must not stay behind.
+#[tokio::test]
+async fn admin_access_without_admin_rights_fails_the_first_connect() {
+    let fake = FakeMiniserver::start_default().await;
+    fake.state.set_user_is_admin(false);
+    let (handler, _events) = RecordingHandler::new();
+    let mut cfg = common::test_config(&fake);
+    cfg.admin_access = true;
+    let err = common::within(20, "connect", LoxClient::connect(cfg, handler))
+        .await
+        .expect_err("no admin rights");
+    assert!(matches!(err, Error::AdminAccessDenied), "{err:?}");
+    assert_eq!(fake.state.tokens_issued(), 1);
+    assert_eq!(fake.state.killed_tokens().len(), 1);
+}
+
+#[tokio::test]
+async fn a_user_without_admin_rights_connects_when_none_are_asked_for() {
+    let fake = FakeMiniserver::start_default().await;
+    fake.state.set_user_is_admin(false);
+    let (handler, _events) = RecordingHandler::new();
+    let client = common::within(
+        20,
+        "connect",
+        LoxClient::connect(common::test_config(&fake), handler),
+    )
+    .await
+    .expect("connect");
+    client.stop().await.expect("stop");
+}
+
+/// When the rights go away later, a new token is tried once, and then the
+/// client stops instead of retrying.
+#[tokio::test]
+async fn losing_the_admin_rights_stops_the_client() {
+    let fake = FakeMiniserver::start_default().await;
+    let (handler, mut events) = RecordingHandler::new();
+    let mut cfg = common::test_config(&fake);
+    cfg.admin_access = true;
+    cfg.connect_delay_secs = 0;
+    let client = common::within(20, "connect", LoxClient::connect(cfg, handler))
+        .await
+        .expect("connect");
+
+    fake.state.set_user_is_admin(false);
+    fake.state.session(0).await.close(1000);
+    common::wait_rec(&mut events, 20, |rec| matches!(rec, Rec::Closed)).await;
+    assert_eq!(client.state(), ConnState::Closed);
+    assert_eq!(fake.state.session_count(), 2);
+    assert_eq!(fake.state.count("jdev/sys/getjwt"), 2);
+
+    let _ = common::within(15, "stop", client.stop()).await;
+}
