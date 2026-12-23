@@ -103,6 +103,7 @@ pub fn ll_status_hint(code: &str) -> &'static str {
         "404" => " (unrecognized command)",
         "420" => " (authentication timed out)",
         "423" => " (the requesting user is disabled)",
+        "429" => " (too many requests in a short time)",
         "500" => " (Miniserver internal error)",
         "503" => " (Miniserver is restarting and not ready for requests)",
         "901" => " (maximum number of concurrent connections reached)",

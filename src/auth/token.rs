@@ -69,6 +69,52 @@ impl TokenInfo {
     }
 }
 
+/// `tokenRights` for a log line: the granted permissions by name, then the
+/// bitmap itself, e.g. `App|OpModes|AD|AdoptUI (0x684)`.
+///
+/// Names follow the "List of permission bit-flags" of the protocol document. A
+/// bit it does not list only shows in the bitmap.
+pub(crate) struct Rights(pub Option<u32>);
+
+const RIGHTS: [&str; 17] = [
+    "Admin",
+    "Web",
+    "App",
+    "Config",
+    "FTP",
+    "EditUser",
+    "Expert",
+    "OpModes",
+    "SysWS",
+    "AD",
+    "AdoptUI",
+    "UserMgmt",
+    "DeviceMgmt",
+    "PluginMgmt",
+    "TrustJWT",
+    "TriggerUpdate",
+    "TriggerBackup",
+];
+
+impl std::fmt::Display for Rights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(bits) = self.0 else {
+            return f.write_str("not reported");
+        };
+        let mut separator = "";
+        for (bit, name) in RIGHTS.iter().enumerate() {
+            if bits & (1 << bit) != 0 {
+                write!(f, "{separator}{name}")?;
+                separator = "|";
+            }
+        }
+        if separator.is_empty() {
+            f.write_str("none")?;
+        }
+        write!(f, " ({bits:#x})")
+    }
+}
+
 /// Renders as `<redacted, N bytes>` — or `<empty>` for zero length.
 pub(crate) struct Redacted(pub usize);
 
@@ -131,6 +177,20 @@ mod tests {
         );
         assert_eq!(info.rights, Some(4));
         assert!(!format!("{info:?}").contains("secret"));
+    }
+
+    #[test]
+    fn rights_are_named_and_keep_the_bitmap() {
+        // What firmware 17.3 grants for the App permission.
+        assert_eq!(
+            Rights(Some(0x684)).to_string(),
+            "App|OpModes|AD|AdoptUI (0x684)"
+        );
+        assert_eq!(Rights(Some(1)).to_string(), "Admin (0x1)");
+        // A bit the document does not list still shows.
+        assert_eq!(Rights(Some(0x20004)).to_string(), "App (0x20004)");
+        assert_eq!(Rights(Some(0)).to_string(), "none (0x0)");
+        assert_eq!(Rights(None).to_string(), "not reported");
     }
 
     #[test]

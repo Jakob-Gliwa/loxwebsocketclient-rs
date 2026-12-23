@@ -44,6 +44,7 @@ use loxwebsocket::proto::{DaytimerEntry, WeatherEntry};
 use loxwebsocket::{
     ClientEvent, ConnectConfig, DaytimerEvent, LoxHandler, LoxoneUuid, WeatherEvent,
 };
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -453,6 +454,7 @@ pub struct FakeState {
     prog_file: Mutex<Option<(String, Vec<u8>)>>,
     /// Body served for `dev/fslist/prog/` instead of the generated listing.
     listing_override: Mutex<Option<Vec<u8>>>,
+    http_answers: Mutex<HashMap<String, (u16, Vec<u8>)>>,
     /// Prefix of the next command whose answer is held back and sent just
     /// before the answer to the command after it: a late answer.
     hold_answer: Mutex<Option<String>>,
@@ -494,9 +496,26 @@ impl FakeState {
             http_keys: Mutex::new(Vec::new()),
             prog_file: Mutex::new(None),
             listing_override: Mutex::new(None),
+            http_answers: Mutex::new(HashMap::new()),
             hold_answer: Mutex::new(None),
             drop_answer: Mutex::new(None),
         })
+    }
+
+    /// Answer every `GET /{path}` with exactly this, credentials or not.
+    pub fn answer_http(&self, path: &str, status: u16, body: &[u8]) {
+        self.http_answers
+            .lock()
+            .expect("answers lock")
+            .insert(path.to_string(), (status, body.to_vec()));
+    }
+
+    pub(crate) fn http_answer(&self, path: &str) -> Option<(u16, Vec<u8>)> {
+        self.http_answers
+            .lock()
+            .expect("answers lock")
+            .get(path)
+            .cloned()
     }
 
     /// Answer `dev/fslist/prog/` with exactly `body` (still HTTP 200).
