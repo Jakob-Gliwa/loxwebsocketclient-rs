@@ -69,6 +69,23 @@ impl TokenPermission {
     }
 }
 
+impl From<TokenPermission> for u32 {
+    fn from(permission: TokenPermission) -> Self {
+        permission.id()
+    }
+}
+
+/// "Right to login to Loxone Config" among the permission bits, `tokenRights`
+/// included; what [`ConnectConfig::admin_access`] asks for on top of the
+/// [`TokenPermission`].
+///
+/// Measured on firmware 17.3.12.11: `dev/fslist/prog/` answers 403 to a token
+/// without it, the Admin, FTP and system-level web service rights
+/// notwithstanding. The Miniserver adds Admin and the web services by itself.
+///
+/// [`ConnectConfig::admin_access`]: crate::ConnectConfig::admin_access
+pub(crate) const RIGHT_CONFIG: u32 = 0x8;
+
 impl std::fmt::Display for TokenPermission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.id())
@@ -222,12 +239,13 @@ pub fn cmd_getkey2(username: &str) -> String {
 
 /// Build the `getjwt` command after hashing credentials.
 ///
-/// `client_info` is URL-encoded as the protocol document asks: a space or a
-/// slash in it would otherwise change the shape of the command.
+/// `permission` is a [`TokenPermission`], or a bitmap holding one of them and
+/// further rights. `client_info` is URL-encoded as the protocol document asks:
+/// a space or a slash in it would otherwise change the shape of the command.
 pub fn cmd_request_token(
     cred_hash: &str,
     username: &str,
-    permission: TokenPermission,
+    permission: impl Into<u32>,
     client_uuid: &str,
     client_info: &str,
 ) -> String {
@@ -235,7 +253,7 @@ pub fn cmd_request_token(
         percent_encoding::utf8_percent_encode(client_info, percent_encoding::NON_ALPHANUMERIC);
     format!(
         "{CMD_REQUEST_TOKEN_JWT}{cred_hash}/{username}/{}/{client_uuid}/{info}",
-        permission.id()
+        permission.into()
     )
 }
 
@@ -355,7 +373,7 @@ pub fn build_acquire_token_cmd(
     getkey2_payload: &[u8],
     username: &str,
     password: &str,
-    permission: TokenPermission,
+    permission: impl Into<u32>,
     client_uuid: &str,
     client_info: &str,
 ) -> Result<(String, HashAlg)> {

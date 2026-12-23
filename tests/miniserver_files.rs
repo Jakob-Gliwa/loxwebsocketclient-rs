@@ -167,7 +167,8 @@ async fn a_refused_token_is_reported_with_its_rights_and_the_firmware() {
     assert_eq!(
         err.to_string(),
         "HTTP status 403: GET /dev/fslist/prog/: \"error 403 Forbidden\" \
-         [token rights: App (0x4); firmware: 15.2.11.4]"
+         [token rights: App (0x4); firmware: 15.2.11.4] \
+         — this may need the Config right, which admin_access asks for"
     );
     client.stop().await.expect("stop");
 }

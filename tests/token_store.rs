@@ -50,6 +50,31 @@ async fn connect(cfg: ConnectConfig) -> LoxClient<RecordingHandler> {
         .expect("connect")
 }
 
+/// Switching admin access must neither come back with a token that lacks the
+/// rights, nor keep one that has them.
+#[tokio::test]
+async fn switching_admin_access_does_not_reuse_the_saved_token() {
+    let dir = TempDir::new("admin");
+    let store = dir.store();
+    let fake = FakeMiniserver::start_default().await;
+    for (n, (admin_access, rights)) in [(false, 0x4), (true, 0x10d), (false, 0x4)]
+        .into_iter()
+        .enumerate()
+    {
+        let client = connect(ConnectConfig {
+            kill_token_on_stop: false,
+            admin_access,
+            ..config(&fake, &store)
+        })
+        .await;
+        assert_eq!(client.token_info().and_then(|t| t.rights), Some(rights));
+        assert_eq!(fake.state.tokens_issued(), n as u64 + 1);
+        common::within(15, "stop", client.stop())
+            .await
+            .expect("stop");
+    }
+}
+
 #[tokio::test]
 async fn a_restart_reuses_the_saved_token_instead_of_acquiring_one() {
     let dir = TempDir::new("reuse");

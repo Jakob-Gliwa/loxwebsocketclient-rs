@@ -9,7 +9,24 @@ file was introduced.
 
 ## [Unreleased]
 
+### Added
+
+- `ConnectConfig::admin_access`, off by default, asks for a token with the
+  right to Loxone Config. `config_xml` needs it since firmware 17.3.12.11 at
+  the latest, which answers 403 to any other token; 17.3.11.12 still took it.
+  A user without that right then fails the login with the new
+  `Error::AdminAccessDenied` instead of a request later on; the error is
+  terminal. A stored token is not reused across a change of the
+  option. **Breaking** for a `ConnectConfig` built without
+  `..ConnectConfig::new()`.
+
 ### Changed
+
+- `build_acquire_token_cmd` and `cmd_request_token` take any `Into<u32>` as
+  the permission, so that further rights can be asked for. A
+  `TokenPermission` still works.
+- `Error::CredentialsRejected` with 403 says that the user is locked or may
+  not have the rights asked for.
 
 - A 401 or 403 from `get_with_token`, and with it `config_xml`, names the
   token's rights and the firmware version: whether an endpoint accepts a token
