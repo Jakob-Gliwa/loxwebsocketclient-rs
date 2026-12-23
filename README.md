@@ -117,7 +117,7 @@ if client.structure_version().await? != cached_version {
 }
 ```
 
-Why the transports differ: the Miniserver serves files on the WebSocket only for a plaintext request (an encrypted one gets 404), and the filesystem API not at all there. Over HTTP the session's token stands in for the password: each request fetches a fresh key from `jdev/sys/getkey` and sends `?autht={hash}&user={user}`, which the Miniserver accepts exactly once. A hash read off the wire is worthless, so this holds on plain `http://` and on Gen1 Miniservers without TLS. An LL refusal the Miniserver serves with HTTP 200 (`{"LL":{"Code":"403"}}`, `<LL Code="403"/>`) is reported as `Error::HttpStatus` with that code. On a 401 or 403 the message also names the token's rights and the firmware version, since whether an endpoint accepts a token depends on both.
+Why the transports differ: the Miniserver serves files on the WebSocket only for a plaintext request (an encrypted one gets 404), and the filesystem API not at all there. Over HTTP the session's token stands in for the password: each request fetches a fresh key from `jdev/sys/getkey` and sends `?autht={hash}&user={user}`, which the Miniserver accepts exactly once. This works on plain `http://` and on Gen1 Miniservers without TLS too. An LL refusal the Miniserver serves with HTTP 200 (`{"LL":{"Code":"403"}}`, `<LL Code="403"/>`) is reported as `Error::HttpStatus` with that code. On a 401 or 403 the message also names the token's rights and the firmware version, since whether an endpoint accepts a token depends on both.
 
 `LoxClient::http()` returns the underlying `HttpClient`, which shares the session's `TlsContext` and pin. Its `get` is a single-request client by design: every response is capped at `max_bytes`, any status other than `2xx` is an `Error::HttpStatus`, and redirects are not followed (a `3xx` error names its `Location`).
 
@@ -129,7 +129,7 @@ Tokens are held in memory and never exposed through a getter; `LoxClient::token_
 |---|---|
 | Transport disconnect, reconnect | Reused via `getkey` + `authwithtoken` |
 | Close code 4004 / 4005 / 4006 (user changed or disabled) | Discarded |
-| Any `authwithtoken` refusal except 423 / 500 / 503 / 901 | Discarded, new one acquired |
+| Any `authwithtoken` refusal except 423 / 429 / 500 / 503 / 901 | Discarded, new one acquired |
 | 401 with reason `pwdChangeRequired` (firmware 17.3) | **Kept** — it stays valid until the password is changed; the client stops with `Error::PasswordChangeRequired` |
 | `LL` 901 (connection limit reached) | **Kept**; the Miniserver is full, which says nothing about the token. Long backoff |
 | Less than 5 minutes of lifetime left | Replaced with a new one; the old one is left to expire, because a `killtoken` makes the Miniserver close the connection the handshake runs on |

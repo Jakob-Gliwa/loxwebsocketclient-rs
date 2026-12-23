@@ -9,6 +9,8 @@ file was introduced.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-23
+
 ### Added
 
 - `ConnectConfig::admin_access`, off by default, asks for a token with the
@@ -16,9 +18,8 @@ file was introduced.
   the latest, which answers 403 to any other token; 17.3.11.12 still took it.
   A user without that right then fails the login with the new
   `Error::AdminAccessDenied` instead of a request later on; the error is
-  terminal. A stored token is not reused across a change of the
-  option. **Breaking** for a `ConnectConfig` built without
-  `..ConnectConfig::new()`.
+  terminal. A stored token is not reused across a change of the option.
+  **Breaking** for a `ConnectConfig` built without `..ConnectConfig::new()`.
 
 ### Changed
 
@@ -27,7 +28,6 @@ file was introduced.
   `TokenPermission` still works.
 - `Error::CredentialsRejected` with 403 says that the user is locked or may
   not have the rights asked for.
-
 - A 401 or 403 from `get_with_token`, and with it `config_xml`, names the
   token's rights and the firmware version: whether an endpoint accepts a token
   depends on both, and the bare status said neither. The firmware is asked for
@@ -44,6 +44,11 @@ file was introduced.
   reported with its status instead of as a missing value. Firmware 17.3
   throttles `getkey` with 429, which now also has its own explanation.
 - An error unpacking the configuration names the file.
+- `authwithtoken` answering 429 keeps the token. It was thrown away and a new
+  one asked for at once, from a Miniserver that had just asked for fewer
+  requests.
+- The `info` line about a learned serial number no longer contains it, since
+  such lines get pasted into bug reports. It moved to `debug`.
 
 ## [0.6.1] - 2026-12-20
 
@@ -397,7 +402,8 @@ file was introduced.
 
 Initial release.
 
-[Unreleased]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.4.1...v0.5.0

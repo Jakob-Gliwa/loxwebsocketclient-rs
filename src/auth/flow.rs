@@ -132,7 +132,7 @@ pub fn ll_status_hint(code: &str) -> &'static str {
 ///
 /// The set is defined by its complement: a refusal keeps the token only when it
 /// demonstrably describes something *other* than the token — the Miniserver's
-/// own state (500, 503, 901) or the user's account (423). Discarding one on 901
+/// own state (429, 500, 503, 901) or the user's account (423). Discarding one on 901
 /// would be the clearest mistake: it would throw away a valid token and then ask
 /// for a replacement over the very connection the Miniserver just said it has no
 /// room for.
@@ -146,7 +146,7 @@ pub fn ll_status_hint(code: &str) -> &'static str {
 /// presents the same token, is refused the same way, and never falls back to
 /// username and password.
 pub fn ll_status_invalidates_token(code: &str) -> bool {
-    !matches!(code, "200" | "423" | "500" | "503" | "901")
+    !matches!(code, "200" | "423" | "429" | "500" | "503" | "901")
 }
 
 /// The error a non-200 LL status maps to.
@@ -559,6 +559,8 @@ mod tests {
         assert!(!ll_status_invalidates_token("500"));
         assert!(!ll_status_invalidates_token("503"));
         assert!(!ll_status_invalidates_token("423"));
+        // Throttled: asking for another token would only add to it.
+        assert!(!ll_status_invalidates_token("429"));
         assert!(!ll_status_invalidates_token("200"));
     }
 

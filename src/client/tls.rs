@@ -536,7 +536,10 @@ impl LoxoneCloudVerifier {
         let mut slot = lock(&self.serial);
         match slot.as_deref() {
             None => {
-                info!(serial = %serial, "learned the Miniserver serial from its certificate");
+                // Info lines end up in bug reports, and the serial names the
+                // Miniserver's public address.
+                info!("learned the Miniserver serial from its certificate");
+                debug!(serial = %serial, "learned serial");
                 *slot = Some(serial);
                 Ok(())
             }
