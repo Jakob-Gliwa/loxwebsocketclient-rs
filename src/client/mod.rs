@@ -31,7 +31,7 @@ pub use tls::{ExpiredCertificates, LoxoneCloudOptions, TlsContext, TlsMode};
 
 use crate::auth::flow::CMD_GET_KEY;
 use crate::auth::store::token_binding;
-use crate::auth::token::Redacted;
+use crate::auth::token::{Redacted, Rights};
 use crate::auth::{
     DEFAULT_CLIENT_INFO, TokenPermission, TokenStore, build_token_hash, cmd_check_token,
     payload_ll_status,
@@ -61,6 +61,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, timeout};
+use tracing::debug;
 
 /// Default depth of the façade → writer command channel.
 pub const COMMAND_CHANNEL_DEPTH: usize = 32;
@@ -452,6 +453,10 @@ impl<H: LoxHandler> LoxClient<H> {
     /// of their own, with this user's rights. Keep the default `https`. Size cap, timeout and redirect rules are those of
     /// [`HttpClient::get`]; an LL error envelope served with HTTP 200 becomes
     /// an [`Error::HttpStatus`] carrying the LL code.
+    ///
+    /// On a 401 or 403 the message also names the token's rights and the
+    /// firmware, because whether an endpoint accepts a token depends on both.
+    /// Asking for the firmware takes one more unauthenticated request.
     pub async fn get_with_token(
         &self,
         path: &str,
@@ -469,7 +474,7 @@ impl<H: LoxHandler> LoxClient<H> {
             percent_encoding::NON_ALPHANUMERIC,
         );
         let sep = if path.contains('?') { '&' } else { '?' };
-        let body = self
+        let answer = self
             .http
             .get(
                 &format!("{path}{sep}autht={hash}&user={user}"),
@@ -477,20 +482,33 @@ impl<H: LoxHandler> LoxClient<H> {
                 timeout,
                 max_bytes,
             )
-            .await?;
-        // A refusal can come back as HTTP 200 with an LL envelope; report it
-        // as the status it is rather than hand it on as file content.
-        if let Some(status) = http::ll_error_code(&body) {
-            let shown = path.split('?').next().unwrap_or(path);
-            return Err(Error::HttpStatus {
-                status,
-                message: format!(
-                    "GET /{} (LL status behind HTTP 200)",
-                    shown.trim_start_matches('/')
-                ),
-            });
+            .await
+            // A refusal can come back as HTTP 200 with an LL envelope; report
+            // it as the status it is rather than hand it on as file content.
+            .and_then(|body| http::refuse_ll_error(path, body));
+        match answer {
+            Err(Error::HttpStatus {
+                status: status @ (401 | 403),
+                message,
+            }) => {
+                let firmware = match self.http.api_info().await {
+                    Ok(info) => info.version,
+                    Err(e) => {
+                        debug!("firmware version unavailable: {e}");
+                        None
+                    }
+                };
+                Err(Error::HttpStatus {
+                    status,
+                    message: format!(
+                        "{message} [token rights: {}; firmware: {}]",
+                        Rights(token.rights),
+                        firmware.as_deref().unwrap_or("unknown")
+                    ),
+                })
+            }
+            other => other,
         }
-        Ok(body)
     }
 
     /// The Miniserver's configuration as XML (the project the Loxone Config
@@ -510,6 +528,7 @@ impl<H: LoxHandler> LoxClient<H> {
             )
             .await?;
         let name = crate::config::select_newest_config(&listing)?;
+        debug!(file = %name, listing_bytes = listing.len(), "newest configuration selected");
         let raw = self
             .get_with_token(
                 &format!("dev/fsget/prog/{name}"),
@@ -517,7 +536,12 @@ impl<H: LoxHandler> LoxClient<H> {
                 MAX_CONFIG_DOWNLOAD_BYTES,
             )
             .await?;
-        crate::config::unpack_config(&raw)
+        let xml = crate::config::unpack_config(&raw).map_err(|e| match e {
+            Error::Protocol(what) => Error::Protocol(format!("{name}: {what}")),
+            e => e,
+        })?;
+        debug!(file = %name, packed_bytes = raw.len(), xml_bytes = xml.len(), "configuration downloaded");
+        Ok(xml)
     }
 
     /// Send an encrypted request/response command; returns the type-0 payload.

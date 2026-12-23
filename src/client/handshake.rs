@@ -5,6 +5,7 @@
 //! writer task yet, which is why request/response here is a plain
 //! send-then-read rather than a correlated queue.
 
+use crate::auth::token::Rights;
 use crate::auth::{
     CMD_ENABLE_UPDATES, CMD_GET_KEY, CMD_KEY_EXCHANGE, LxToken, REASON_PWD_CHANGE_REQUIRED,
     apply_valid_until, build_acquire_token_cmd, build_token_hash, cmd_auth_with_token, cmd_getkey2,
@@ -189,6 +190,11 @@ impl<H: LoxHandler> Handshake<'_, H> {
         if token.token.is_empty() {
             return Err(Error::auth("acquire_token: empty token"));
         }
+        debug!(
+            rights = %Rights(token.rights),
+            expires_in_secs = token.seconds_to_expire(),
+            "token acquired"
+        );
         Ok(token)
     }
 

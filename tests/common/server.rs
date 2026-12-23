@@ -150,6 +150,7 @@ async fn write_http_with(
         302 => "Found",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         _ => "Not Found",
     };
     let head = format!(
@@ -202,6 +203,9 @@ fn http_response(
     authorized: bool,
     has_auth: bool,
 ) -> (u16, Vec<u8>) {
+    if let Some(answer) = state.http_answer(path) {
+        return answer;
+    }
     // The one binary route: the configuration file under `dev/fsget/prog/`.
     if path == "dev/fslist/prog/"
         && authorized

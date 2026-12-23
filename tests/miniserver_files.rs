@@ -144,6 +144,56 @@ async fn token_authenticated_get_needs_no_password_and_a_fresh_key_per_call() {
     client.stop().await.expect("stop");
 }
 
+/// A refusal has to explain itself in one line: that line is what ends up in a
+/// bug report. The page is the one firmware 17.3 sends.
+#[tokio::test]
+async fn a_refused_token_is_reported_with_its_rights_and_the_firmware() {
+    let fake = FakeMiniserver::start_default().await;
+    fake.state.answer_http(
+        "dev/fslist/prog/",
+        403,
+        b"<html><head><title>error</title></head><body><errorcode>403</errorcode> \
+          <errordetail>Forbidden</errordetail></body></html>",
+    );
+    let client = connected(&fake).await;
+    let err = client
+        .get_with_token("dev/fslist/prog/", Duration::from_secs(5), 1 << 20)
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(err, Error::HttpStatus { status: 403, .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "HTTP status 403: GET /dev/fslist/prog/: \"error 403 Forbidden\" \
+         [token rights: App (0x4); firmware: 15.2.11.4]"
+    );
+    client.stop().await.expect("stop");
+}
+
+/// Firmware 17.3 throttles `getkey`; that must not read like a protocol error.
+#[tokio::test]
+async fn a_throttled_getkey_is_reported_as_such() {
+    let fake = FakeMiniserver::start_default().await;
+    let client = connected(&fake).await;
+    fake.state.answer_http(
+        "jdev/sys/getkey",
+        200,
+        br#"{"LL":{"control":"dev/sys/getkey","value":"","Code":"429"}}"#,
+    );
+    let err = client
+        .get_with_token("dev/fslist/prog/", Duration::from_secs(5), 1 << 20)
+        .await
+        .expect_err("throttled");
+    assert!(
+        matches!(err, Error::HttpStatus { status: 429, .. }),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("jdev/sys/getkey"), "{err}");
+    client.stop().await.expect("stop");
+}
+
 /// A bare LoxCC container around `xml`, LZ4 block mode, as firmware 17 writes.
 #[cfg(feature = "config")]
 fn loxcc(xml: &[u8]) -> Vec<u8> {

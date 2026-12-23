@@ -5,6 +5,7 @@
 //! write half and the salt state) and the token refresher (a plain client of
 //! the writer). Everything they share lives behind `Arc`s created per session.
 
+use crate::auth::token::Rights;
 use crate::client::ConnectConfig;
 use crate::client::connect::{Endpoints, split_ws, ws_connect};
 use crate::client::frames::MessageReader;
@@ -324,9 +325,11 @@ async fn sleep_unless_stopped(total: Duration, stopped: &AtomicBool) -> bool {
 
 /// Ask the Miniserver about itself before spending a TLS handshake and an
 /// authentication on a connection it will refuse anyway.
-async fn preflight(ctx: &SessionCtx) -> Result<()> {
+///
+/// Returns the firmware version when the answer carried one.
+async fn preflight(ctx: &SessionCtx) -> Result<Option<String>> {
     if !ctx.cfg.receive_updates && !ctx.cfg.local_only {
-        return Ok(());
+        return Ok(None);
     }
     let info = match ctx.http.api_info().await {
         Ok(info) => info,
@@ -334,7 +337,7 @@ async fn preflight(ctx: &SessionCtx) -> Result<()> {
             // Unreachable over HTTP does not imply unreachable over the
             // WebSocket port; let the connect attempt decide.
             debug!("reachability probe failed: {e}");
-            return Ok(());
+            return Ok(None);
         }
     };
     if ctx.cfg.local_only && info.local == Some(false) {
@@ -346,7 +349,24 @@ async fn preflight(ctx: &SessionCtx) -> Result<()> {
     if info.https_status == Some(1) && !ctx.endpoints.use_tls {
         warn!("Miniserver offers TLS but the configured URL is plain http");
     }
-    Ok(())
+    Ok(info.version)
+}
+
+/// One line per session with what a later refusal depends on: which rights the
+/// token has, how long it lives, and the firmware if the preflight asked.
+fn log_session_up(ctx: &SessionCtx, firmware: Option<&str>) {
+    let token = ctx.shared.token();
+    info!(
+        "session up over {}: token rights {}, valid for {} h, firmware {}",
+        if ctx.endpoints.use_tls {
+            "TLS"
+        } else {
+            "plain ws"
+        },
+        Rights(token.rights),
+        token.seconds_to_expire() / 3600,
+        firmware.unwrap_or("not queried"),
+    );
 }
 
 async fn session_once<H: LoxHandler>(
@@ -368,9 +388,10 @@ async fn session_once<H: LoxHandler>(
 
     let cfg = &ctx.cfg;
 
-    if let Err(e) = preflight(ctx).await {
-        bail!(e);
-    }
+    let firmware = match preflight(ctx).await {
+        Ok(version) => version,
+        Err(e) => bail!(e),
+    };
 
     if ctx.tls.needs_pin_bootstrap()
         && let Err(e) = ctx.http.bootstrap_pin().await
@@ -426,6 +447,7 @@ async fn session_once<H: LoxHandler>(
     }
 
     let connected_at = Instant::now();
+    log_session_up(ctx, firmware.as_deref());
     ctx.shared.set_state(ConnState::Connected);
     ctx.shared.metrics.mark_connected();
     if is_reconnect {

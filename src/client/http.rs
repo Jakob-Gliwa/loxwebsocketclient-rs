@@ -207,13 +207,15 @@ impl HttpClient {
         credentials: Option<(&str, &str)>,
         timeout_secs: u64,
     ) -> Result<Bytes> {
-        self.get(
-            path,
-            credentials,
-            Duration::from_secs(timeout_secs),
-            MAX_LL_BYTES,
-        )
-        .await
+        let body = self
+            .get(
+                path,
+                credentials,
+                Duration::from_secs(timeout_secs),
+                MAX_LL_BYTES,
+            )
+            .await?;
+        refuse_ll_error(path, body)
     }
 
     /// One-time key from `jdev/sys/getkey`, for hashing a token into a
@@ -250,7 +252,8 @@ impl HttpClient {
     /// - `timeout` covers the whole request: connect, TLS handshake, headers
     ///   and body.
     /// - Reading stops with [`Error::Http`] once the body exceeds `max_bytes`.
-    /// - Any status other than `2xx` is an [`Error::HttpStatus`]. Redirects are
+    /// - Any status other than `2xx` is an [`Error::HttpStatus`], quoting what
+    ///   the Miniserver sent with it. Redirects are
     ///   **not** followed; a `3xx` error names its `Location` instead.
     pub async fn get(
         &self,
@@ -262,7 +265,7 @@ impl HttpClient {
         let path = path.trim_start_matches('/');
         // Messages name the path without its query: that is where an `autht`
         // hash travels, and it has no business in a log line.
-        let shown = path.split('?').next().unwrap_or(path);
+        let shown = without_query(path);
         let response = tokio::time::timeout(timeout, self.get_inner(path, credentials, max_bytes))
             .await
             .map_err(|_| Error::Timeout(format!("HTTP GET /{shown}")))??;
@@ -279,7 +282,7 @@ impl HttpClient {
             }),
             status => Err(Error::HttpStatus {
                 status,
-                message: format!("GET /{shown}"),
+                message: format!("GET /{shown}{}", quoted_reason(&response.body)),
             }),
         }
     }
@@ -343,7 +346,7 @@ impl HttpClient {
             .await
             .map_err(|e| {
                 if e.is::<LengthLimitError>() {
-                    let shown = path.split('?').next().unwrap_or(path);
+                    let shown = without_query(path);
                     Error::http(format!("GET /{shown}: response exceeds {max_bytes} bytes"))
                 } else {
                     Error::http(e.to_string())
@@ -398,6 +401,100 @@ pub(crate) fn ll_error_code(body: &[u8]) -> Option<u16> {
         .collect();
     let code: u16 = std::str::from_utf8(&digits).ok()?.parse().ok()?;
     (code != 200).then_some(code)
+}
+
+/// `body`, or the refusal it carries as an [`Error::HttpStatus`].
+///
+/// See [`ll_error_code`] for why HTTP 200 does not settle that.
+pub(crate) fn refuse_ll_error(path: &str, body: Bytes) -> Result<Bytes> {
+    match ll_error_code(&body) {
+        None => Ok(body),
+        Some(status) => Err(Error::HttpStatus {
+            status,
+            message: format!(
+                "GET /{} (LL status behind HTTP 200){}",
+                without_query(path).trim_start_matches('/'),
+                quoted_reason(&body)
+            ),
+        }),
+    }
+}
+
+/// `path` without its query, which is where an `autht` hash travels.
+fn without_query(path: &str) -> &str {
+    path.split('?').next().unwrap_or(path)
+}
+
+/// What the Miniserver sent along with a refusal, as `: "…"` for the end of an
+/// error message, or nothing if the body says nothing.
+///
+/// One line without markup, control characters, one-time hashes or serial
+/// numbers: it ends up in logs, and from there in bug reports.
+fn quoted_reason(body: &[u8]) -> String {
+    const MAX_CHARS: usize = 120;
+    // Hashes are 40 or 64 hex digits, a serial number 12.
+    const MAX_HEX_RUN: usize = 11;
+
+    let body = String::from_utf8_lossy(&body[..body.len().min(4096)]);
+    // Error pages are HTML; an XML envelope is nothing but a tag and stays.
+    let mut text = String::with_capacity(body.len());
+    let mut in_tag = false;
+    for c in body.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                text.push(' ');
+            }
+            c if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    if text.trim().is_empty() {
+        text = body.into_owned();
+    }
+    // An envelope may echo the request, credentials in the query included.
+    while let Some(at) = text.find("?autht=").or_else(|| text.find("&autht=")) {
+        let end = text[at..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<'))
+            .map_or(text.len(), |len| at + len);
+        text.replace_range(at..end, "");
+    }
+
+    let mut line = String::new();
+    let mut hex_run = String::new();
+    let flush = |line: &mut String, run: &mut String| {
+        if run.len() > MAX_HEX_RUN {
+            line.push('…');
+        } else {
+            line.push_str(run);
+        }
+        run.clear();
+    };
+    for word in text.split(|c: char| c.is_whitespace() || c.is_control()) {
+        if word.is_empty() {
+            continue;
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        for c in word.chars() {
+            if c.is_ascii_hexdigit() {
+                hex_run.push(c);
+            } else {
+                flush(&mut line, &mut hex_run);
+                line.push(c);
+            }
+        }
+        flush(&mut line, &mut hex_run);
+    }
+    if line.is_empty() {
+        return String::new();
+    }
+    if line.chars().count() > MAX_CHARS {
+        line = line.chars().take(MAX_CHARS).collect::<String>() + "…";
+    }
+    format!(": \"{line}\"")
 }
 
 /// The bytes after the first occurrence of `needle`.
@@ -622,6 +719,48 @@ mod tests {
         let mut big = br#"{"LL":{"Code":"403"}}"#.to_vec();
         big.resize(8192, b' ');
         assert_eq!(ll_error_code(&big), None);
+    }
+
+    #[test]
+    fn the_reason_of_a_refusal_is_quoted() {
+        // The error page of firmware 17.3.
+        assert_eq!(
+            quoted_reason(
+                b"<html><head><title>error</title></head><body><errorcode>403</errorcode> \
+                  <errordetail>Forbidden</errordetail></body></html>"
+            ),
+            r#": "error 403 Forbidden""#
+        );
+        assert_eq!(
+            quoted_reason(br#"<LL Code="403" value="denied"/>"#),
+            r#": "<LL Code="403" value="denied"/>""#
+        );
+        assert_eq!(quoted_reason(b""), "");
+        assert_eq!(quoted_reason(b" \r\n"), "");
+    }
+
+    #[test]
+    fn a_quoted_reason_is_one_short_line_without_secrets() {
+        let hash = "ab".repeat(32);
+        let body = format!(
+            r#"{{"LL":{{"control":"dev/fslist/prog/?autht={hash}&user=jane","value":"504F94A0B1C2 {hash}","Code":"403"}}}}"#
+        );
+        assert_eq!(
+            quoted_reason(body.as_bytes()),
+            r#": "{"LL":{"control":"dev/fslist/prog/","value":"… …","Code":"403"}}""#
+        );
+        assert_eq!(quoted_reason(b"a\nb\x1b[31mc"), r#": "a b [31mc""#);
+        let long = quoted_reason("zü".repeat(500).as_bytes());
+        assert!(long.chars().count() < 130, "{long}");
+    }
+
+    #[test]
+    fn an_ll_refusal_names_path_and_status() {
+        let throttled = Bytes::from_static(br#"{"LL":{"value":"","Code":"429"}}"#);
+        let err = refuse_ll_error("jdev/sys/getkey?x=1", throttled).unwrap_err();
+        assert!(matches!(err, Error::HttpStatus { status: 429, .. }));
+        let shown = err.to_string();
+        assert!(shown.contains("GET /jdev/sys/getkey (LL"), "{shown}");
     }
 
     #[test]

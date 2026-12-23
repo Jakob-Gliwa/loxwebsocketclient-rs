@@ -9,6 +9,25 @@ file was introduced.
 
 ## [Unreleased]
 
+### Changed
+
+- A 401 or 403 from `get_with_token`, and with it `config_xml`, names the
+  token's rights and the firmware version: whether an endpoint accepts a token
+  depends on both, and the bare status said neither. The firmware is asked for
+  only then, with one unauthenticated request.
+- `Error::HttpStatus` quotes what the Miniserver sent along with a refusal,
+  shortened to one line without markup, hashes and serial numbers.
+- Every session logs one `info` line with the token's rights and lifetime, and
+  the firmware version if the preflight asked for it. `debug` adds the acquired
+  token's rights and which configuration file was chosen and unpacked.
+
+### Fixed
+
+- An LL refusal of `getkey`, `getPublicKey` and `getcertificate` over HTTP is
+  reported with its status instead of as a missing value. Firmware 17.3
+  throttles `getkey` with 429, which now also has its own explanation.
+- An error unpacking the configuration names the file.
+
 ## [0.6.1] - 2026-12-20
 
 ### Security
