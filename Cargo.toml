@@ -2,7 +2,7 @@
 
 [package]
 name = "loxwebsocket"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 # The committed Cargo.lock needs at least 1.87 (`ctutils` 0.4.4+, the
 # RUSTSEC-2026-0385 fix) and is resolved against 1.100; `as_chunks` needs 1.88.
@@ -55,7 +55,7 @@ hex = "0.4"
 # CRC32, sometimes inside a zip. lz4_flex is pure Rust and does both modes;
 # miniz_oxide is raw inflate for the one zip entry, read from the central directory
 # directly rather than through the `zip` crate and its compression zoo.
-lz4_flex = { version = "0.14", optional = true }
+lz4_flex = { version = "1", optional = true }
 crc32fast = { version = "1.5", optional = true }
 miniz_oxide = { version = "0.9", optional = true }
 

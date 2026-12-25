@@ -156,12 +156,10 @@ fn decompress_lz4(data: &[u8], uncompressed_size: usize) -> Result<Vec<u8>> {
 
 /// LZ4 block mode, with the size the header promised as the *upper bound*.
 ///
-/// `lz4_flex::block::decompress` writes through an unchecked pointer into a
-/// `Vec::with_capacity`, and its own documentation says it may panic when the
-/// size passed is smaller than the real output. A header that understates its
-/// uncompressed size is exactly what a corrupt download looks like, so that
-/// would turn bad input into a dead process. `decompress_into` writes into a
-/// bounded slice instead, which is what `LZ4_decompress_safe` does.
+/// A header that understates its uncompressed size is exactly what a corrupt
+/// download looks like, so that has to be an error. `decompress_into` writes
+/// into a bounded slice and reports output that does not fit, which is what
+/// `LZ4_decompress_safe` does.
 fn decompress_block(data: &[u8], uncompressed_size: usize) -> Result<Vec<u8>> {
     let mut out = vec![0u8; uncompressed_size];
     match lz4_flex::block::decompress_into(data, &mut out) {
@@ -491,9 +489,6 @@ mod tests {
 
     /// A header claiming less than the payload really holds must be an error and
     /// must not take the process down.
-    ///
-    /// This is the regression test for using `decompress_into` over
-    /// `lz4_flex::block::decompress`, whose own docs say it may panic here.
     #[test]
     fn a_lying_uncompressed_size_is_rejected_rather_than_fatal() {
         let mut bad = container(XML);
