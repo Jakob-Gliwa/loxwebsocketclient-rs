@@ -1,7 +1,9 @@
 name: Security audit
 
 # Advisories appear without the dependency graph changing, so this runs on a
-# schedule as well as whenever the manifest or lockfile moves.
+# schedule as well as whenever the manifest or lockfile moves. Pull requests are
+# not filtered by path: `cargo audit` is a required check on main, and a required
+# check that a path filter skips would leave the pull request pending.
 on:
   push:
     paths:
@@ -10,10 +12,6 @@ on:
       - .cargo/audit.toml
       - .github/workflows/audit.yml
   pull_request:
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - .cargo/audit.toml
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
@@ -27,9 +25,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-audit
 

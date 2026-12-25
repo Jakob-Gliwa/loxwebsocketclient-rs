@@ -1,8 +1,9 @@
 name: Dependabot auto-merge
 
-# Queues semver-patch Dependabot PRs for auto-merge. The merge itself waits for
-# the required CI checks set in main's branch protection; minor and major bumps
-# are left for manual review.
+# Queues Dependabot PRs for auto-merge: every semver-patch update, and semver-minor
+# updates of crates that are at 1.0 or later. The merge itself waits for the
+# required checks set in main's branch protection. Major bumps, and minor bumps of
+# 0.x crates (breaking under Cargo's rules), are left for manual review.
 on: pull_request
 
 permissions:
@@ -16,13 +17,19 @@ jobs:
     timeout-minutes: 5
     if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'Jakob-Gliwa/loxwebsocketclient-rs'
     steps:
-      - uses: dependabot/fetch-metadata@v3
+      - uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         id: metadata
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Enable auto-merge
-        if: steps.metadata.outputs.update-type == 'version-update:semver-patch'
+        # A minor update whose previous version is unknown counts as 0.x.
+        if: >-
+          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+          (steps.metadata.outputs.update-type == 'version-update:semver-minor' &&
+          steps.metadata.outputs.package-ecosystem == 'cargo' &&
+          !contains(steps.metadata.outputs.updated-dependencies-json, '"prevVersion":"0.') &&
+          !contains(steps.metadata.outputs.updated-dependencies-json, '"prevVersion":""'))
         run: gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
