@@ -9,6 +9,15 @@ file was introduced.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-25
+
+### Changed
+
+- The `config` feature uses `lz4_flex` 1.0, which unpacks the configuration in
+  safe Rust only.
+- Updated the locked dependencies, among them `tokio` 1.55.0 and `thiserror`
+  2.0.24. No change to the API of this crate.
+
 ## [0.7.0] - 2026-12-23
 
 ### Added
@@ -402,7 +411,8 @@ file was introduced.
 
 Initial release.
 
-[Unreleased]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Jakob-Gliwa/loxwebsocketclient-rs/compare/v0.5.0...v0.6.0
