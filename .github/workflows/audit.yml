@@ -19,6 +19,10 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# The token only needs to read the repository.
+permissions:
+  contents: read
+
 jobs:
   audit:
     name: cargo audit

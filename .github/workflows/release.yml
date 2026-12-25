@@ -22,6 +22,10 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
+# The token only needs to read the repository; `publish` asks for more itself.
+permissions:
+  contents: read
+
 jobs:
   # The full lint/test/MSRV matrix, against the tagged commit rather than main.
   checks:

@@ -19,6 +19,10 @@ env:
   # warnings from this crate.
   RUSTFLAGS: -D warnings
 
+# The token only needs to read the repository.
+permissions:
+  contents: read
+
 jobs:
   lint:
     name: Format, clippy, docs
