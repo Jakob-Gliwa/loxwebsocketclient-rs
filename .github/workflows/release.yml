@@ -38,7 +38,7 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Tag matches manifest version
         if: github.ref_type == 'tag'
@@ -47,11 +47,11 @@ jobs:
           [ "$manifest" = "${GITHUB_REF_NAME#v}" ] \
             || { echo "tag ${GITHUB_REF_NAME#v} != Cargo.toml $manifest"; exit 1; }
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # Exchanges the GitHub OIDC token for a 30-minute crates.io token, so no
       # long-lived registry credential exists anywhere.
-      - uses: rust-lang/crates-io-auth-action@v1
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
 
       - name: Publish

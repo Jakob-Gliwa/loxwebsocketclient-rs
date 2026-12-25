@@ -1,4 +1,5 @@
-# Weekly dependency PRs. Semver-major bumps stay separate because they usually
+# Weekly dependency PRs, for versions that have been out for a week (security
+# updates do not wait). Semver-major bumps stay separate because they usually
 # need code changes. CI's MSRV job (`cargo +1.100 check --locked`) rejects lockfile bumps
 # that would raise the effective minimum Rust version.
 version: 2
@@ -10,14 +11,22 @@ updates:
       day: monday
       time: "05:00"
       timezone: Europe/Berlin
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     commit-message:
       prefix: deps
     # Patch and minor are grouped separately so that the patch PR carries a
     # pure semver-patch update type, which dependabot-auto-merge.yml merges.
+    # Minor updates of crates at 1.0 or later are merged too, so they get a group
+    # of their own: one 0.x crate in it would hold the whole group back. Add a
+    # crate to `cargo-minor-stable` once it reaches 1.0.
     groups:
       cargo-patch:
         update-types: [patch]
+      cargo-minor-stable:
+        update-types: [minor]
+        patterns: [bytes, hyper, lz4_flex, thiserror, tokio, tracing, url, webpki-roots]
       cargo-minor:
         update-types: [minor]
 
@@ -28,6 +37,8 @@ updates:
       day: monday
       time: "05:00"
       timezone: Europe/Berlin
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: ci
     groups:
